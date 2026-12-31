@@ -2788,6 +2788,150 @@ func TestStatefulSetHonorRevisionHistoryLimit(t *testing.T) {
 	})
 }
 
+type failingRevisionHistory struct {
+	history.Interface
+	revisions cache.Indexer
+	quota     int
+	createErr error
+	deleteErr error
+}
+
+func (h failingRevisionHistory) CreateControllerRevision(parent metav1.Object, rev *apps.ControllerRevision, collisionCount *int32) (*apps.ControllerRevision, error) {
+	if len(h.revisions.ListKeys()) >= h.quota {
+		return nil, h.createErr
+	}
+	return h.Interface.CreateControllerRevision(parent, rev, collisionCount)
+}
+
+func (h failingRevisionHistory) DeleteControllerRevision(rev *apps.ControllerRevision) error {
+	if h.deleteErr != nil {
+		return h.deleteErr
+	}
+	return h.Interface.DeleteControllerRevision(rev)
+}
+
+func TestStatefulSetPreservesPartitionOnRevisionCreateError(t *testing.T) {
+	set := newStatefulSet(2)
+	set.Spec.RevisionHistoryLimit = ptr.To[int32](1)
+	set.Spec.UpdateStrategy.RollingUpdate = &apps.RollingUpdateStatefulSetStrategy{Partition: ptr.To[int32](1)}
+	currentImage := set.Spec.Template.Spec.Containers[0].Image
+	current := newRevisionOrDie(set, 1)
+	set.Spec.Template.Spec.Containers[0].Image = "nginx:canary"
+	inUse := newRevisionOrDie(set, 2)
+	canary := newStatefulSetPod(set, 1)
+	canary.Status.Phase = v1.PodRunning
+	setPodRevision(canary, inUse.Name)
+	set.Spec.Template.Spec.Containers[0].Image = "nginx:superseded"
+	superseded := newRevisionOrDie(set, 3)
+	set.Status.CurrentRevision = current.Name
+	set.Status.UpdateRevision = superseded.Name
+	set.Spec.Template.Spec.Containers[0].Image = "nginx:next"
+
+	om, _, control := setupController(fake.NewSimpleClientset(set))
+	ssc := control.(*defaultStatefulSetControl)
+	for _, rev := range []*apps.ControllerRevision{current, inUse, superseded} {
+		rev.Namespace = set.Namespace
+		if err := om.revisionsIndexer.Add(rev); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// With Pod 0 missing, only status identifies the revision needed below the partition.
+	createErr := errors.New("ControllerRevision quota exceeded")
+	ssc.controllerHistory = failingRevisionHistory{Interface: ssc.controllerHistory, revisions: om.revisionsIndexer, quota: 3, createErr: createErr}
+	if _, err := ssc.UpdateStatefulSet(t.Context(), set, []*v1.Pod{canary}, time.Now()); !errors.Is(err, createErr) {
+		t.Fatalf("expected revision creation error, got %v", err)
+	}
+	if _, found, err := om.revisionsIndexer.Get(inUse); err != nil || !found {
+		t.Fatalf("expected to retain the canary revision %s, got found=%t, err=%v", inUse.Name, found, err)
+	}
+
+	// The retry can only succeed if cleanup freed a slot by deleting the superseded revision.
+	if _, err := ssc.UpdateStatefulSet(t.Context(), set, []*v1.Pod{canary}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	pod, err := om.GetPod(set.Namespace, getPodName(set, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := pod.Spec.Containers[0].Image; got != currentImage || getPodRevision(pod) != current.Name {
+		t.Errorf("Pod %s below the partition was recreated with image %q at revision %q, want %q at %q", pod.Name, got, getPodRevision(pod), currentImage, current.Name)
+	}
+}
+
+func TestStatefulSetCurrentRevisionRetentionOnCreateError(t *testing.T) {
+	rollingUpdate := func(partition int32) apps.StatefulSetUpdateStrategy {
+		return apps.StatefulSetUpdateStrategy{
+			Type:          apps.RollingUpdateStatefulSetStrategyType,
+			RollingUpdate: &apps.RollingUpdateStatefulSetStrategy{Partition: &partition},
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		replicas int32
+		strategy apps.StatefulSetUpdateStrategy
+		retain   bool
+	}{
+		{"positive partition", 1, rollingUpdate(1), true},
+		{"zero partition", 1, rollingUpdate(0), false},
+		{"scaled to zero", 0, rollingUpdate(1), false},
+		{"on delete", 1, apps.StatefulSetUpdateStrategy{Type: apps.OnDeleteStatefulSetStrategyType}, false},
+		{"implicit partition from current replicas", 1, apps.StatefulSetUpdateStrategy{Type: apps.RollingUpdateStatefulSetStrategyType}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			set := newStatefulSet(tc.replicas)
+			set.Spec.Ordinals = &apps.StatefulSetOrdinals{Start: 5}
+			set.Spec.UpdateStrategy = tc.strategy
+			set.Spec.RevisionHistoryLimit = ptr.To[int32](0)
+			current := newRevisionOrDie(set, 1)
+			current.Namespace = set.Namespace
+			set.Status = apps.StatefulSetStatus{
+				Replicas: 1, CurrentReplicas: 1, UpdatedReplicas: 1,
+				CurrentRevision: current.Name, UpdateRevision: current.Name,
+			}
+			set.Spec.Template.Spec.Containers[0].Image = "nginx:next"
+			om, _, control := setupController(fake.NewSimpleClientset(set))
+			if err := om.revisionsIndexer.Add(current); err != nil {
+				t.Fatal(err)
+			}
+
+			ssc := control.(*defaultStatefulSetControl)
+			createErr := errors.New("ControllerRevision quota exceeded")
+			ssc.controllerHistory = failingRevisionHistory{Interface: ssc.controllerHistory, revisions: om.revisionsIndexer, quota: 1, createErr: createErr}
+			if _, err := ssc.UpdateStatefulSet(t.Context(), set, nil, time.Now()); !errors.Is(err, createErr) {
+				t.Fatalf("expected revision creation error, got %v", err)
+			}
+			if _, retained, err := om.revisionsIndexer.Get(current); err != nil {
+				t.Fatal(err)
+			} else if retained != tc.retain {
+				t.Errorf("current revision retained = %t, want %t", retained, tc.retain)
+			}
+		})
+	}
+}
+
+func TestStatefulSetRevisionCreateAndCleanupErrors(t *testing.T) {
+	set := newStatefulSet(1)
+	set.Spec.RevisionHistoryLimit = ptr.To[int32](0)
+	// A revision can exist before the controller has successfully written status.
+	stale := newRevisionOrDie(set, 1)
+	stale.Namespace = set.Namespace
+	set.Spec.Template.Spec.Containers[0].Image = "nginx:next"
+	om, _, control := setupController(fake.NewSimpleClientset(set))
+	if err := om.revisionsIndexer.Add(stale); err != nil {
+		t.Fatal(err)
+	}
+	ssc := control.(*defaultStatefulSetControl)
+	createErr := errors.New("failed to create ControllerRevision")
+	deleteErr := errors.New("failed to delete ControllerRevision")
+	ssc.controllerHistory = failingRevisionHistory{Interface: ssc.controllerHistory, revisions: om.revisionsIndexer, quota: 1, createErr: createErr, deleteErr: deleteErr}
+
+	_, err := ssc.UpdateStatefulSet(t.Context(), set, nil, time.Now())
+	if !errors.Is(err, createErr) || !errors.Is(err, deleteErr) {
+		t.Errorf("expected both revision creation and cleanup errors, got %v", err)
+	}
+}
+
 func TestStatefulSetControlLimitsHistory(t *testing.T) {
 	tests := []struct {
 		name       string
