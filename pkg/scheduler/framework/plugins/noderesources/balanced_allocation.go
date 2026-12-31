@@ -91,7 +91,7 @@ func (ba *BalancedAllocation) PreScore(ctx context.Context, cycleState fwk.Cycle
 		podRequests: podRequests,
 	}
 	if ba.enableDRAExtendedResource {
-		draPreScoreState, status := getDRAPreScoredParams(ba.draManager, ba.resources)
+		draPreScoreState, status := getDRAPreScoredParams(ctx, ba.draManager, ba.resources)
 		if status != nil {
 			return status
 		}
@@ -155,7 +155,7 @@ func (ba *BalancedAllocation) Score(ctx context.Context, state fwk.CycleState, p
 			return 0, nil
 		}
 		if ba.enableDRAExtendedResource {
-			draPreScoreState, status := getDRAPreScoredParams(ba.draManager, ba.resources)
+			draPreScoreState, status := getDRAPreScoredParams(ctx, ba.draManager, ba.resources)
 			if status != nil {
 				return 0, status
 			}
