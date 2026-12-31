@@ -20,12 +20,14 @@ import (
 	"context"
 	"testing"
 
+	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apiserver/pkg/authentication/user"
 	"k8s.io/apiserver/pkg/authorization/authorizer"
 	"k8s.io/apiserver/pkg/endpoints/request"
 	"k8s.io/kubernetes/pkg/apis/admissionregistration"
+	rbacv1helpers "k8s.io/kubernetes/pkg/apis/rbac/v1"
 	"k8s.io/kubernetes/pkg/registry/admissionregistration/resolver"
 )
 
@@ -52,7 +54,7 @@ func TestAuthorization(t *testing.T) {
 			userInfo: &user.DefaultInfo{Groups: []string{user.AllAuthenticated}},
 			obj:      validMutatingAdmissionPolicy(),
 			auth: func(ctx context.Context, a authorizer.Attributes) (authorized authorizer.Decision, reason string, err error) {
-				if a.GetResource() == "replicalimits" {
+				if a.GetResource() == "replicalimits" && a.GetName() == "" && a.GetNamespace() == "" {
 					return authorizer.DecisionAllow, "", nil
 				}
 				return authorizer.DecisionDeny, "", nil
@@ -65,6 +67,34 @@ func TestAuthorization(t *testing.T) {
 				}, nil
 			},
 			expectErr: false,
+		},
+		{
+			name:     "resourceNames wildcard is literal",
+			userInfo: &user.DefaultInfo{Groups: []string{user.AllAuthenticated}},
+			obj:      validMutatingAdmissionPolicy(),
+			auth: func(ctx context.Context, a authorizer.Attributes) (authorized authorizer.Decision, reason string, err error) {
+				rule := &rbacv1.PolicyRule{
+					Verbs:         []string{"get"},
+					APIGroups:     []string{"rules.example.com"},
+					Resources:     []string{"replicalimits"},
+					ResourceNames: []string{"*"},
+				}
+				if rbacv1helpers.VerbMatches(rule, a.GetVerb()) &&
+					rbacv1helpers.APIGroupMatches(rule, a.GetAPIGroup()) &&
+					rbacv1helpers.ResourceMatches(rule, a.GetResource(), a.GetSubresource()) &&
+					rbacv1helpers.ResourceNameMatches(rule, a.GetName()) {
+					return authorizer.DecisionAllow, "", nil
+				}
+				return authorizer.DecisionDeny, "", nil
+			},
+			resourceResolver: func(gvk schema.GroupVersionKind) (schema.GroupVersionResource, error) {
+				return schema.GroupVersionResource{
+					Group:    "rules.example.com",
+					Version:  "v1",
+					Resource: "replicalimits",
+				}, nil
+			},
+			expectErr: true,
 		},
 		{
 			name:     "denied",
