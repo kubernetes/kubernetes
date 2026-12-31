@@ -73,6 +73,30 @@ func init() {
 			"spec.containers": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.containers[*].livenessProbe.failureThreshold": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].livenessProbe.initialDelaySeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].livenessProbe.periodSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].livenessProbe.timeoutSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].readinessProbe.failureThreshold": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].readinessProbe.initialDelaySeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].readinessProbe.periodSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].readinessProbe.timeoutSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
 			"spec.containers[*].securityContext.cgroupOptions.mountMode": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
@@ -93,6 +117,18 @@ func init() {
 			},
 			"spec.containers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
+			},
+			"spec.containers[*].startupProbe.failureThreshold": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].startupProbe.initialDelaySeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].startupProbe.periodSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
+			},
+			"spec.containers[*].startupProbe.timeoutSeconds": {
+				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 			},
 			"spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
 				{ErrorType: "FieldValueInvalid", Origin: "union"},

@@ -54,6 +54,21 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"probe zero values": {
+				input: podtest.MakePod("foo", podtest.SetContainers(podtest.MakeContainer("app", podtest.SetContainerReadinessProbe(api.Probe{
+					ProbeHandler:     api.ProbeHandler{Exec: &api.ExecAction{Command: []string{"true"}}},
+					SuccessThreshold: 1,
+				})))),
+			},
+			"probe forbidden on regular init container": {
+				input: podtest.MakePod("foo", podtest.SetInitContainers(podtest.MakeContainer("init", podtest.SetContainerReadinessProbe(api.Probe{
+					ProbeHandler:   api.ProbeHandler{Exec: &api.ExecAction{Command: []string{"true"}}},
+					TimeoutSeconds: -1,
+				})))),
+				expectedErrs: field.ErrorList{
+					field.Forbidden(field.NewPath("spec", "initContainers").Index(0).Child("readinessProbe"), "").MarkFromImperative(),
+				},
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

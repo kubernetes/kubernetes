@@ -46,6 +46,7 @@ import (
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
 	ndf "k8s.io/component-helpers/nodedeclaredfeatures/features"
 	kubeletapis "k8s.io/kubelet/pkg/apis"
+	podutil "k8s.io/kubernetes/pkg/api/pod"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	"k8s.io/kubernetes/pkg/apis/core"
 	"k8s.io/kubernetes/pkg/capabilities"
@@ -8325,7 +8326,7 @@ func TestValidateProbe(t *testing.T) {
 	}
 
 	for _, p := range successCases {
-		if errs := validateProbe(p, defaultGracePeriod, field.NewPath("field"), PodValidationOptions{}); len(errs) != 0 {
+		if errs := validateProbe(p, defaultGracePeriod, field.NewPath("field"), podutil.Containers); len(errs) != 0 {
 			t.Errorf("expected success: %v", errs)
 		}
 	}
@@ -8337,7 +8338,7 @@ func TestValidateProbe(t *testing.T) {
 		errorCases = append(errorCases, probe)
 	}
 	for _, p := range errorCases {
-		if errs := validateProbe(p, defaultGracePeriod, field.NewPath("field"), PodValidationOptions{}); len(errs) == 0 {
+		if errs := validateProbe(p, defaultGracePeriod, field.NewPath("field"), podutil.Containers); len(errs) == 0 {
 			t.Errorf("expected failure for %v", p)
 		}
 	}
@@ -8443,7 +8444,7 @@ func Test_validateProbe(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			got := validateProbe(tt.args.probe, defaultGracePeriod, tt.args.fldPath, PodValidationOptions{})
+			got := validateProbe(tt.args.probe, defaultGracePeriod, tt.args.fldPath, podutil.Containers)
 			if len(got) != len(tt.want) {
 				t.Errorf("validateProbe() = %v, want %v", got, tt.want)
 				return
@@ -9846,11 +9847,11 @@ func TestValidateContainers(t *testing.T) {
 			TerminationMessagePolicy: "File",
 		}},
 		field.ErrorList{
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.initialDelaySeconds"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.timeoutSeconds"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.periodSeconds"},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.initialDelaySeconds", CoveredByDeclarative: true},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.timeoutSeconds", CoveredByDeclarative: true},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.periodSeconds", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.successThreshold"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.failureThreshold"},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.failureThreshold", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.terminationGracePeriodSeconds"},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].livenessProbe.successThreshold"},
 		},
@@ -9877,11 +9878,11 @@ func TestValidateContainers(t *testing.T) {
 			TerminationMessagePolicy: "File",
 		}},
 		field.ErrorList{
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.initialDelaySeconds"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.timeoutSeconds"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.periodSeconds"},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.initialDelaySeconds", CoveredByDeclarative: true},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.timeoutSeconds", CoveredByDeclarative: true},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.periodSeconds", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.successThreshold"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.failureThreshold"},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.failureThreshold", CoveredByDeclarative: true},
 			// terminationGracePeriodSeconds returns multiple validation errors here:
 			// containers[0].readinessProbe.terminationGracePeriodSeconds: Invalid value: -1: must be greater than 0
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].readinessProbe.terminationGracePeriodSeconds"},
@@ -9911,11 +9912,11 @@ func TestValidateContainers(t *testing.T) {
 			TerminationMessagePolicy: "File",
 		}},
 		field.ErrorList{
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.initialDelaySeconds"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.timeoutSeconds"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.periodSeconds"},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.initialDelaySeconds", CoveredByDeclarative: true},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.timeoutSeconds", CoveredByDeclarative: true},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.periodSeconds", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.successThreshold"},
-			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.failureThreshold"},
+			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.failureThreshold", CoveredByDeclarative: true},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.terminationGracePeriodSeconds"},
 			{Type: field.ErrorTypeInvalid, Field: "containers[0].startupProbe.successThreshold"},
 		},

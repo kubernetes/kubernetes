@@ -1408,6 +1408,174 @@ func Validate_PodSpec(
 			if earlyReturn {
 				return // do not proceed
 			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "livenessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.LivenessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "initialDelaySeconds",
+								func(o *corev1.Probe) *int32 { return &o.InitialDelaySeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "livenessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.LivenessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "timeoutSeconds",
+								func(o *corev1.Probe) *int32 { return &o.TimeoutSeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "livenessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.LivenessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "periodSeconds",
+								func(o *corev1.Probe) *int32 { return &o.PeriodSeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "livenessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.LivenessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "failureThreshold",
+								func(o *corev1.Probe) *int32 { return &o.FailureThreshold }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "readinessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.ReadinessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "initialDelaySeconds",
+								func(o *corev1.Probe) *int32 { return &o.InitialDelaySeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "readinessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.ReadinessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "timeoutSeconds",
+								func(o *corev1.Probe) *int32 { return &o.TimeoutSeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "readinessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.ReadinessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "periodSeconds",
+								func(o *corev1.Probe) *int32 { return &o.PeriodSeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "readinessProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.ReadinessProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "failureThreshold",
+								func(o *corev1.Probe) *int32 { return &o.FailureThreshold }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "startupProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.StartupProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "initialDelaySeconds",
+								func(o *corev1.Probe) *int32 { return &o.InitialDelaySeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "startupProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.StartupProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "timeoutSeconds",
+								func(o *corev1.Probe) *int32 { return &o.TimeoutSeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "startupProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.StartupProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "periodSeconds",
+								func(o *corev1.Probe) *int32 { return &o.PeriodSeconds }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
+			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil,
+				func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Container) field.ErrorList {
+					return validate.Subfield(ctx, op, fldPath, obj, oldObj, "startupProbe",
+						func(o *corev1.Container) *corev1.Probe { return o.StartupProbe }, validate.SemanticDeepEqual,
+						func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *corev1.Probe) field.ErrorList {
+							return validate.Subfield(ctx, op, fldPath, obj, oldObj, "failureThreshold",
+								func(o *corev1.Probe) *int32 { return &o.FailureThreshold }, validate.DirectEqual,
+								func(ctx context.Context, op operation.Operation, fldPath *field.Path, obj, oldObj *int32) field.ErrorList {
+									return validate.Minimum(ctx, op, fldPath, obj, oldObj, 0)
+								})
+						})
+				}).MarkAlpha(); len(e) != 0 {
+				errs = append(errs, e...)
+			}
 			// iterate the list and call the type's validation function
 			if e := validate.EachValSliceVal(ctx, op, fldPath, obj, oldObj, nil, nil, Validate_Container); len(e) != 0 {
 				errs = append(errs, e...)
