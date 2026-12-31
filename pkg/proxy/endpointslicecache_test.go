@@ -371,6 +371,72 @@ func TestEndpointInfoByServicePort(t *testing.T) {
 	}
 }
 
+func TestEndpointInfoByServicePortSameIP(t *testing.T) {
+	endpoint := func(ready, terminating bool) discovery.Endpoint {
+		return discovery.Endpoint{
+			Addresses: []string{"10.0.1.1"},
+			Conditions: discovery.EndpointConditions{
+				Ready:       ptr.To(ready),
+				Serving:     ptr.To(ready),
+				Terminating: ptr.To(terminating),
+			},
+		}
+	}
+	ready := endpoint(true, false)
+	notReady := endpoint(false, false)
+	terminating := endpoint(false, true)
+
+	testCases := map[string]struct {
+		slices        [][]discovery.Endpoint
+		expectedReady bool
+	}{
+		"ready before not ready": {
+			slices:        [][]discovery.Endpoint{{ready, notReady}},
+			expectedReady: true,
+		},
+		"not ready before ready": {
+			slices:        [][]discovery.Endpoint{{notReady, ready}},
+			expectedReady: true,
+		},
+		"ready and not ready in different slices": {
+			slices:        [][]discovery.Endpoint{{ready}, {notReady}},
+			expectedReady: true,
+		},
+		"not ready replaces terminating": {
+			slices:        [][]discovery.Endpoint{{terminating, notReady}},
+			expectedReady: false,
+		},
+		"terminating does not replace not ready": {
+			slices:        [][]discovery.Endpoint{{notReady, terminating}},
+			expectedReady: false,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			serviceName := types.NamespacedName{Namespace: "ns1", Name: "svc1"}
+			// Slices are stored in a map, so repeat to cover different iteration orders.
+			for range 20 {
+				esCache := NewEndpointSliceCache("host1", nil)
+				for i, endpoints := range tc.slices {
+					es := generateEndpointSlice(serviceName.Name, serviceName.Namespace, i+1, 0, 999, 999, nil, []*int32{ptr.To[int32](80)})
+					es.Endpoints = endpoints
+					esCache.updatePending(es, false)
+				}
+
+				got := esCache.endpointInfoByServicePort(serviceName, esCache.trackerByServiceMap[serviceName].pending)
+				info := got[makeServicePortName("ns1", "svc1", "port-0", v1.ProtocolTCP)]["10.0.1.1:80"]
+				if info == nil {
+					t.Fatalf("expected an endpoint for 10.0.1.1:80, got %v", got)
+				}
+				if info.IsReady() != tc.expectedReady || info.IsTerminating() {
+					t.Fatalf("expected ready=%t terminating=false, got ready=%t terminating=%t", tc.expectedReady, info.IsReady(), info.IsTerminating())
+				}
+			}
+		})
+	}
+}
+
 func TestEsDataChanged(t *testing.T) {
 	p80 := int32(80)
 	p443 := int32(443)
