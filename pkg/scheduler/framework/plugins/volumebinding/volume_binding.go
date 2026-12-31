@@ -32,6 +32,7 @@ import (
 	corelisters "k8s.io/client-go/listers/core/v1"
 	storagelisters "k8s.io/client-go/listers/storage/v1"
 	"k8s.io/component-helpers/storage/ephemeral"
+	"k8s.io/component-helpers/storage/volume"
 	"k8s.io/klog/v2"
 	fwk "k8s.io/kube-scheduler/framework"
 	"k8s.io/kubernetes/pkg/scheduler/apis/config"
@@ -40,6 +41,7 @@ import (
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/helper"
 	"k8s.io/kubernetes/pkg/scheduler/framework/plugins/names"
 	"k8s.io/kubernetes/pkg/scheduler/util"
+	"k8s.io/utils/ptr"
 )
 
 const (
@@ -160,6 +162,17 @@ func (pl *VolumeBinding) isSchedulableAfterCSINodeChange(logger klog.Logger, pod
 	return fwk.QueueSkip, nil
 }
 
+func claimNameForVolume(pod *v1.Pod, vol *v1.Volume) string {
+	switch {
+	case vol.PersistentVolumeClaim != nil:
+		return vol.PersistentVolumeClaim.ClaimName
+	case vol.Ephemeral != nil:
+		return ephemeral.VolumeClaimName(pod, vol)
+	default:
+		return ""
+	}
+}
+
 func (pl *VolumeBinding) isSchedulableAfterPersistentVolumeClaimChange(logger klog.Logger, pod *v1.Pod, oldObj, newObj interface{}) (fwk.QueueingHint, error) {
 	_, newPVC, err := util.As[*v1.PersistentVolumeClaim](oldObj, newObj)
 	if err != nil {
@@ -177,18 +190,8 @@ func (pl *VolumeBinding) isSchedulableAfterPersistentVolumeClaimChange(logger kl
 		return fwk.QueueSkip, nil
 	}
 
-	for _, vol := range pod.Spec.Volumes {
-		var pvcName string
-		switch {
-		case vol.PersistentVolumeClaim != nil:
-			pvcName = vol.PersistentVolumeClaim.ClaimName
-		case vol.Ephemeral != nil:
-			pvcName = ephemeral.VolumeClaimName(pod, &vol)
-		default:
-			continue
-		}
-
-		if pvcName == newPVC.Name {
+	for i := range pod.Spec.Volumes {
+		if claimNameForVolume(pod, &pod.Spec.Volumes[i]) == newPVC.Name {
 			// Return Queue because, in this case,
 			// all PVC creations and almost all PVC updates could make the Pod schedulable.
 			logger.V(5).Info("PersistentVolumeClaim the pod requires was created or updated, potentially making the target Pod schedulable")
@@ -282,24 +285,49 @@ func (pl *VolumeBinding) isSchedulableAfterCSIDriverChange(logger klog.Logger, p
 		return fwk.Queue, err
 	}
 
-	logger = klog.LoggerWithValues(
-		logger,
-		"Pod", klog.KObj(pod),
-		"CSIDriver", klog.KObj(modifiedCSIDriver),
-	)
+	if !ptr.Deref(originalCSIDriver.Spec.StorageCapacity, false) || ptr.Deref(modifiedCSIDriver.Spec.StorageCapacity, false) {
+		return fwk.QueueSkip, nil
+	}
 
-	for _, vol := range pod.Spec.Volumes {
-		if vol.CSI == nil || vol.CSI.Driver != modifiedCSIDriver.Name {
+	for i := range pod.Spec.Volumes {
+		vol := &pod.Spec.Volumes[i]
+		if vol.CSI != nil && vol.CSI.Driver == modifiedCSIDriver.Name {
+			return fwk.Queue, nil
+		}
+
+		// For dynamic provisioning the driver comes from the claim's StorageClass.
+		// Missing claims and classes have their own Add events.
+		name := claimNameForVolume(pod, vol)
+		if name == "" {
 			continue
 		}
-		if (originalCSIDriver.Spec.StorageCapacity != nil && *originalCSIDriver.Spec.StorageCapacity) &&
-			(modifiedCSIDriver.Spec.StorageCapacity == nil || !*modifiedCSIDriver.Spec.StorageCapacity) {
-			logger.V(5).Info("CSIDriver was updated and storage capacity got disabled, which may make the pod schedulable")
+		claim, err := pl.PVCLister.PersistentVolumeClaims(pod.Namespace).Get(name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fwk.Queue, err
+		}
+		if claim.Spec.VolumeName != "" {
+			continue
+		}
+		className := volume.GetPersistentVolumeClaimClass(claim)
+		if className == "" {
+			continue
+		}
+		class, err := pl.classLister.Get(className)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fwk.Queue, err
+		}
+		if class.Provisioner == modifiedCSIDriver.Name && class.VolumeBindingMode != nil && *class.VolumeBindingMode == storagev1.VolumeBindingWaitForFirstConsumer {
+			logger.V(5).Info("Storage capacity tracking disabled for the claim's provisioner",
+				"pod", klog.KObj(pod), "PVC", klog.KObj(claim), "CSIDriver", klog.KObj(modifiedCSIDriver))
 			return fwk.Queue, nil
 		}
 	}
-
-	logger.V(5).Info("CSIDriver was created or updated but it doesn't make this pod schedulable")
 	return fwk.QueueSkip, nil
 }
 
