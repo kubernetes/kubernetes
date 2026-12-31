@@ -121,3 +121,39 @@ func TestSetArgValues(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeArgWithBase(t *testing.T) {
+	tests := []struct {
+		name string
+		base string
+		arg  Arg
+		want string
+	}{
+		{
+			name: "unspecified merge method replaces the base",
+			base: "base",
+			arg:  Arg{Name: "flag", Value: "replacement"},
+			want: "replacement",
+		},
+		{
+			name: "append merge method appends to the base",
+			base: "base",
+			arg:  Arg{Name: "flag", Value: "-suffix", MergeMethod: ArgMergeMethodAppend},
+			want: "base-suffix",
+		},
+		{
+			name: "prepend merge method prepends to the base",
+			base: "base",
+			arg:  Arg{Name: "flag", Value: "prefix-", MergeMethod: ArgMergeMethodPrepend},
+			want: "prefix-base",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := MergeArgWithBase(tt.base, tt.arg); got != tt.want {
+				t.Errorf("MergeArgWithBase() = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
