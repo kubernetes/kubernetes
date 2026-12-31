@@ -399,8 +399,11 @@ func (c *coster) costSelect(e ast.Expr) CostEstimate {
 		// path: an Estimator would otherwise report the field's size as the size of the bool.
 		return sum
 	}
+	// Before ModelVersion(1), a selection always qualified its operand's path, even when the
+	// operand had none of its own, producing a bare path the Estimator is asked about. This
+	// mirrors how an index operation qualifies its operand, see indexResultSize.
 	targetPath := c.getPath(sel.Operand())
-	if len(targetPath) > 0 {
+	if len(targetPath) > 0 || c.modelVersion < 1 {
 		c.addPath(e, append(targetPath, sel.FieldName()))
 	}
 	return sum

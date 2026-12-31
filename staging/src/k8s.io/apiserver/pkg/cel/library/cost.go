@@ -19,9 +19,11 @@ package library
 import (
 	"fmt"
 	"math"
+	"sync"
 
 	"cel.dev/cel-go/common/ast"
 	celcost "cel.dev/cel-go/common/cost"
+	"cel.dev/cel-go/common/operators"
 	"cel.dev/cel-go/common/types"
 	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/common/types/traits"
@@ -61,6 +63,13 @@ type CostEstimator struct {
 	// SizeEstimator provides a CostEstimator.EstimateSize that this CostEstimator will delegate size estimation
 	// calculations to if the size is not well known (i.e. a constant).
 	SizeEstimator celcost.Estimator
+
+	// callTargetSizes caches nested ResultSize estimates produced by calls like getQuery()
+	// keyed by the call target's AST node ID so EstimateSize can resolve qualified accesses
+	// (e.g. url(...).getQuery()['k'][0] or url(...).getQuery().k[0]) under CostModelVersion(0),
+	// where cel-go falls back to path hints instead of nested ResultSize fields.
+	mu              sync.RWMutex
+	callTargetSizes map[int64]celcost.SizeEstimate
 }
 
 const (
@@ -522,6 +531,23 @@ func (l *CostEstimator) EstimateCallCost(function, overloadID string, target *ce
 			if function == "getEscapedPath" {
 				sz = sz.Multiply(celcost.SizeEstimate{Min: 1, Max: 3})
 			}
+			if function == "getQuery" {
+				// getQuery returns map<string, list<string>> where the entry count,
+				// key lengths, value list lengths, and value string lengths are each
+				// bounded by the URL length.
+				keySize := celcost.SizeEstimate{Min: 0, Max: sz.Max}
+				elemSize := celcost.SizeEstimate{Min: 0, Max: sz.Max}
+				listSize := celcost.SizeEstimate{Min: 0, Max: sz.Max, Elem: &elemSize}
+				sz = celcost.SizeEstimate{
+					Min:  0,
+					Max:  sz.Max,
+					Key:  &keySize,
+					Elem: &listSize,
+				}
+				if targetExpr := (*target).Expr(); targetExpr != nil {
+					l.recordCallTargetSize(targetExpr.ID(), sz)
+				}
+			}
 			return &celcost.CallEstimate{CostEstimate: celcost.Estimate{Min: 1, Max: 1}, ResultSize: &sz}
 		}
 		return &celcost.CallEstimate{CostEstimate: celcost.Estimate{Min: 1, Max: 1}}
@@ -608,7 +634,62 @@ func (l *CostEstimator) listElementNode(list celcost.AstNode) celcost.AstNode {
 
 func (l *CostEstimator) EstimateSize(element celcost.AstNode) *celcost.SizeEstimate {
 	if l.SizeEstimator != nil {
-		return l.SizeEstimator.EstimateSize(element)
+		if sz := l.SizeEstimator.EstimateSize(element); sz != nil {
+			return sz
+		}
+	}
+	return l.callResultSize(element.Expr())
+}
+
+func (l *CostEstimator) recordCallTargetSize(targetID int64, sz celcost.SizeEstimate) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.callTargetSizes == nil {
+		l.callTargetSizes = make(map[int64]celcost.SizeEstimate)
+	}
+	l.callTargetSizes[targetID] = sz
+}
+
+// callResultSize resolves the nested SizeEstimate for qualified accesses (indexing,
+// field selection, and optional unwrapping) rooted at a tracked call such as getQuery().
+func (l *CostEstimator) callResultSize(e ast.Expr) *celcost.SizeEstimate {
+	if e == nil {
+		return nil
+	}
+	switch e.Kind() {
+	case ast.SelectKind:
+		sel := e.AsSelect()
+		if sel.IsTestOnly() {
+			return nil
+		}
+		if parent := l.callResultSize(sel.Operand()); parent != nil && parent.Elem != nil {
+			res := *parent.Elem
+			return &res
+		}
+	case ast.CallKind:
+		call := e.AsCall()
+		switch call.FunctionName() {
+		case operators.Index, operators.OptIndex, operators.OptSelect:
+			if len(call.Args()) > 0 {
+				if parent := l.callResultSize(call.Args()[0]); parent != nil && parent.Elem != nil {
+					res := *parent.Elem
+					return &res
+				}
+			}
+		case "value":
+			if call.IsMemberFunction() {
+				return l.callResultSize(call.Target())
+			}
+		case "getQuery":
+			if call.IsMemberFunction() && len(call.Args()) == 0 && call.Target() != nil {
+				l.mu.RLock()
+				sz, ok := l.callTargetSizes[call.Target().ID()]
+				l.mu.RUnlock()
+				if ok {
+					return &sz
+				}
+			}
+		}
 	}
 	return nil
 }

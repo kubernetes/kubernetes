@@ -19,15 +19,16 @@ package library
 import (
 	"context"
 	"fmt"
+	"reflect"
 	"testing"
-
-	"cel.dev/cel-go/common/types/ref"
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/checker"
 	"cel.dev/cel-go/common"
 	"cel.dev/cel-go/common/ast"
+	celcost "cel.dev/cel-go/common/cost"
 	"cel.dev/cel-go/common/types"
+	"cel.dev/cel-go/common/types/ref"
 	"cel.dev/cel-go/ext"
 	exprpb "google.golang.org/genproto/googleapis/api/expr/v1alpha1"
 
@@ -1497,7 +1498,12 @@ func TestSize(t *testing.T) {
 			function:   "getQuery",
 			targetSize: exactSize(100),
 			argSizes:   nil,
-			expectSize: exactSize(100),
+			expectSize: checker.SizeEstimate{
+				Min:  0,
+				Max:  100,
+				Key:  &checker.SizeEstimate{Min: 0, Max: 100},
+				Elem: &checker.SizeEstimate{Min: 0, Max: 100, Elem: &checker.SizeEstimate{Min: 0, Max: 100}},
+			},
 		},
 		{
 			name:       "getEscapedPath result size with 3x expansion",
@@ -1531,8 +1537,86 @@ func TestSize(t *testing.T) {
 			if result.ResultSize == nil {
 				t.Fatalf("Expected ResultSize but got none")
 			}
-			if *result.ResultSize != tc.expectSize {
+			if !reflect.DeepEqual(*result.ResultSize, tc.expectSize) {
 				t.Fatalf("Expected %+v but got %+v", tc.expectSize, *result.ResultSize)
+			}
+		})
+	}
+}
+
+type pathSizeEstimator struct {
+	sizes map[string]uint64
+}
+
+func (p *pathSizeEstimator) EstimateSize(element checker.AstNode) *checker.SizeEstimate {
+	path := element.Path()
+	if len(path) == 1 {
+		if max, ok := p.sizes[path[0]]; ok {
+			return &checker.SizeEstimate{Min: 0, Max: max}
+		}
+	}
+	return nil
+}
+
+func (p *pathSizeEstimator) EstimateCallCost(function, overloadID string, target *checker.AstNode, args []checker.AstNode) *checker.CallEstimate {
+	return nil
+}
+
+func TestGetQueryEstimatedCost(t *testing.T) {
+	env, err := cel.NewEnv(
+		cel.Variable("shortUrl", cel.StringType),
+		cel.Variable("longUrl", cel.StringType),
+		cel.OptionalTypes(),
+		ext.Bindings(),
+		URLs(),
+	)
+	if err != nil {
+		t.Fatalf("cel.NewEnv() failed: %v", err)
+	}
+
+	// Reuse a single CostEstimator across multiple rules with different URL bounds to ensure
+	// cached call target sizes do not leak across expressions.
+	est := &CostEstimator{
+		SizeEstimator: &pathSizeEstimator{
+			sizes: map[string]uint64{
+				"shortUrl": 30,
+				"longUrl":  300,
+			},
+		},
+	}
+
+	cases := []struct {
+		expr    string
+		version uint32
+		wantMax uint64
+	}{
+		// ModelVersion(0): indexing and selection into getQuery() must agree and stay bounded.
+		{expr: `url(longUrl).getQuery()['k'][0].matches('^[a-z]+$')`, version: 0, wantMax: 96},
+		{expr: `url(longUrl).getQuery().k[0].matches('^[a-z]+$')`, version: 0, wantMax: 96},
+		{expr: `url(longUrl).getQuery()['k'][?0].value().matches('^[a-z]+$')`, version: 0, wantMax: 97},
+		{expr: `url(longUrl).getQuery().?k[?0].value().matches('^[a-z]+$')`, version: 0, wantMax: 97},
+		{expr: `url(longUrl).getQuery()[?'k'].value()[0].matches('^[a-z]+$')`, version: 0, wantMax: 97},
+		{expr: `url(longUrl).getQuery().?k.value()[0].matches('^[a-z]+$')`, version: 0, wantMax: 97},
+		{expr: `cel.bind(u, url(longUrl), u.getQuery()['k'][0].matches('^[a-z]+$'))`, version: 0, wantMax: 107},
+		{expr: `url(shortUrl).getQuery()['k'][0].matches('^[a-z]+$')`, version: 0, wantMax: 15},
+		{expr: `url(shortUrl).getQuery().k[0].matches('^[a-z]+$')`, version: 0, wantMax: 15},
+		// ModelVersion(1): nested ResultSize bounds getQuery() indexing natively.
+		{expr: `url(longUrl).getQuery()['k'][0].matches('^[a-z]+$')`, version: 1, wantMax: 96},
+		{expr: `url(shortUrl).getQuery()['k'][0].matches('^[a-z]+$')`, version: 1, wantMax: 15},
+	}
+
+	for _, tc := range cases {
+		t.Run(fmt.Sprintf("v%d/%s", tc.version, tc.expr), func(t *testing.T) {
+			compiled, iss := env.Compile(tc.expr)
+			if iss.Err() != nil {
+				t.Fatalf("Compile(%q) failed: %v", tc.expr, iss.Err())
+			}
+			got, err := env.EstimateCost(compiled, est, celcost.ModelVersion(tc.version))
+			if err != nil {
+				t.Fatalf("EstimateCost(%q) failed: %v", tc.expr, err)
+			}
+			if got.Max != tc.wantMax {
+				t.Errorf("EstimateCost(%q, v%d).Max = %d, want %d", tc.expr, tc.version, got.Max, tc.wantMax)
 			}
 		})
 	}
