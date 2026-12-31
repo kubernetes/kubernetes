@@ -414,6 +414,41 @@ func TestExtractResourceValue(t *testing.T) {
 
 			expectedValue: "104857600",
 		},
+		// A quantity past 2^53 is exact as an int64 but not as a float64, so
+		// dividing as float64 rounded the operand down before dividing and
+		// reported a ceiling one short. Pod validation accepts 1Ki for memory
+		// and 1m for cpu, so both of these are reachable from an ordinary spec.
+		{
+			fs: &v1.ResourceFieldSelector{
+				Resource: "limits.memory",
+				Divisor:  resource.MustParse("1Ki"),
+			},
+			cName:         containerName,
+			pod:           getPod(containerName, resources{memoryLimit: "9007199254740993"}),
+			expectedValue: "8796093022209",
+		},
+		{
+			fs: &v1.ResourceFieldSelector{
+				Resource: "limits.cpu",
+				Divisor:  resource.MustParse("1m"),
+			},
+			cName:         containerName,
+			pod:           getPod(containerName, resources{cpuLimit: "9007199254740993m"}),
+			expectedValue: "9007199254740993",
+		},
+		// A limit past int64 saturates Value(), and 2^63 has no int64 to come
+		// back to. Converting it was implementation-defined, so the same spec
+		// reported MaxInt64 on arm64 and MinInt64 on amd64. Integer division
+		// never leaves int64, so the result no longer depends on the build.
+		{
+			fs: &v1.ResourceFieldSelector{
+				Resource: "limits.memory",
+				Divisor:  resource.MustParse("1"),
+			},
+			cName:         containerName,
+			pod:           getPod(containerName, resources{memoryLimit: "9Ei"}),
+			expectedValue: "9223372036854775807",
+		},
 	}
 	as := assert.New(t)
 	for idx, tc := range cases {
