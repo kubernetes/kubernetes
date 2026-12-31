@@ -1530,6 +1530,29 @@ func testEventsAfterLocked(t *testing.T, capacity int, eventRVs []uint64, afterR
 	require.Equal(t, expectedRVs, gotRVs)
 }
 
+func BenchmarkWaitUntilFreshAndGetKeys(b *testing.B) {
+	for _, size := range []int{1_000, 100_000, 1_000_000} {
+		b.Run(fmt.Sprintf("keys=%d", size), func(b *testing.B) {
+			wc := newTestWatchCache(1, DefaultEventFreshDuration, &cache.Indexers{})
+			defer wc.Stop()
+			items := make([]*store.Element, size)
+			for i := range items {
+				items[i] = &store.Element{Key: fmt.Sprintf("/pods/ns/pod-%08d", i)}
+			}
+			require.NoError(b, wc.storage.Replace(items, 1))
+
+			ctx := b.Context()
+			b.ReportAllocs()
+			for b.Loop() {
+				keys, err := wc.WaitUntilFreshAndGetKeys(ctx, 0)
+				if err != nil || len(keys) != size {
+					b.Fatalf("got %d keys, want %d, err: %v", len(keys), size, err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkWatchCache_updateCache(b *testing.B) {
 	store := newTestWatchCache(defaultUpperBoundCapacity, DefaultEventFreshDuration, &cache.Indexers{})
 	defer store.Stop()
