@@ -6875,6 +6875,13 @@ func TestIsPodResizeInProgress(t *testing.T) {
 		}},
 		expectHasResize: false,
 	}, {
+		name: "running container without an actuated record",
+		containers: []testContainer{{
+			allocated: testResources{100, 100, 100, 100},
+			isRunning: true,
+		}},
+		expectHasResize: false,
+	}, {
 		name: "simple resized container/cpu req",
 		containers: []testContainer{{
 			allocated: testResources{100, 200, 100, 200},
