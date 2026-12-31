@@ -1,0 +1,29 @@
+version: 1
+tasks:
+- name: create
+  cmd: kinder
+  args:
+  - create
+  - cluster
+  - --name={{ .vars.cluster }}
+  - --image={{ .env.KINDER_NODE_IMAGE }}
+  - --control-plane-nodes=1
+  - --worker-nodes=0
+- name: configure
+  cmd: kinder
+  args: [do, kubeadm-config, '--name={{ .vars.cluster }}']
+- name: install-candidate
+  cmd: docker
+  args: [cp, '{{ .env.KINDER_KUBEADM_BINARY }}', '{{ .vars.cluster }}-control-plane-1:/kind/candidate']
+- name: check-candidate
+  cmd: bash
+  args:
+  - -euc
+  - |
+    expected=$(sha256sum "$KINDER_KUBEADM_BINARY")
+    actual=$(docker exec "$1" sha256sum /kind/candidate)
+    echo "$actual"
+    [[ ${actual%% *} == "${expected%% *}" ]]
+    docker exec "$1" /kind/candidate version
+  - verify
+  - '{{ .vars.cluster }}-control-plane-1'

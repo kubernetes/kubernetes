@@ -1,0 +1,35 @@
+version: 1
+vars:
+  cluster: 'reg-proxy-{{ .env.KINDER_RUN_ID }}'
+tasks:
+- import: ../common/create.yaml
+- name: disable-proxy
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - sed
+  - -i
+  - '/^kind: ClusterConfiguration$/a proxy:\n  disabled: true'
+  - /kind/kubeadm.conf
+- import: ../common/init.yaml
+- name: verify-disabled-through-upgrade
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - bash
+  - -euc
+  - |
+    export KUBECONFIG=/etc/kubernetes/admin.conf
+    check_absent() {
+      resources=$(kubectl -n kube-system get ds/kube-proxy cm/kube-proxy --ignore-not-found -o name)
+      if [[ -n "$resources" ]]; then
+        echo "Unexpected kube-proxy resources: $resources" >&2
+        exit 1
+      fi
+    }
+    check_absent
+    /kind/candidate upgrade apply phase addon kube-proxy "$(cat /kind/version)"
+    check_absent
+- import: ../common/cleanup.yaml

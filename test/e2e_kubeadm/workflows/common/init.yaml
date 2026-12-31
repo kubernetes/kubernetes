@@ -1,0 +1,15 @@
+version: 1
+tasks:
+- name: init
+  cmd: docker
+  args:
+  - exec
+  - '{{ .vars.cluster }}-control-plane-1'
+  - bash
+  - -euc
+  - |
+    mkdir -p /kinder/patches
+    # The node image supplies the control plane. These phases need no CNI.
+    # The kubelet startup hook needs the root cgroup empty on cgroup v2.
+    exec systemd-run --scope --quiet kubeadm init --config /kind/kubeadm.conf --skip-phases=preflight
+  timeout: 6m
