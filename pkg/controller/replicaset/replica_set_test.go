@@ -489,6 +489,7 @@ func BenchmarkGetReplicaSetsWithSameController(b *testing.B) {
 }
 
 func TestPodControllerLookup(t *testing.T) {
+	logger, _ := ktesting.NewTestContext(t)
 	stopCh := make(chan struct{})
 	defer close(stopCh)
 	manager, informers := testNewReplicaSetControllerFromClient(t, clientset.NewForConfigOrDie(&restclient.Config{Host: "", ContentConfig: restclient.ContentConfig{GroupVersion: &schema.GroupVersion{Group: "", Version: "v1"}}}), stopCh, BurstReplicas)
@@ -539,7 +540,7 @@ func TestPodControllerLookup(t *testing.T) {
 		for _, r := range c.inRSs {
 			informers.Apps().V1().ReplicaSets().Informer().GetIndexer().Add(r)
 		}
-		if rss := manager.getPodReplicaSets(c.pod); rss != nil {
+		if rss := manager.getPodReplicaSets(logger, c.pod); rss != nil {
 			if len(rss) != 1 {
 				t.Errorf("len(rss) = %v, want %v", len(rss), 1)
 				continue
@@ -888,7 +889,7 @@ func TestControllerUpdateRequeue(t *testing.T) {
 
 	// Enqueue once. Then process it. Disable rate-limiting for this.
 	manager.queue = workqueue.NewTypedRateLimitingQueue(workqueue.NewTypedMaxOfRateLimiter[string]()) //nolint:logcheck // Intentionally testing old API here.
-	manager.enqueueRS(rs)
+	manager.enqueueRS(klog.FromContext(ctx), rs)
 	manager.processNextWorkItem(ctx)
 	// It should have been requeued.
 	if got, want := manager.queue.Len(), 1; got != want {
@@ -1236,7 +1237,7 @@ func TestExpectationsOnRecreate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = wait.PollImmediate(100*time.Millisecond, informerSyncTimeout, func() (bool, error) {
+	err = wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, informerSyncTimeout, true, func(context.Context) (bool, error) {
 		logger.V(8).Info("Waiting for queue to have 1 item", "length", manager.queue.Len())
 		return manager.queue.Len() == 1, nil
 	})
@@ -1288,7 +1289,7 @@ func TestExpectationsOnRecreate(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	err = wait.PollImmediate(100*time.Millisecond, informerSyncTimeout, func() (bool, error) {
+	err = wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, informerSyncTimeout, true, func(context.Context) (bool, error) {
 		logger.V(8).Info("Waiting for queue to have 1 item", "length", manager.queue.Len())
 		return manager.queue.Len() == 1, nil
 	})
@@ -1330,7 +1331,7 @@ func TestExpectationsOnRecreate(t *testing.T) {
 		t.Fatal("New RS has the same UID as the old one!")
 	}
 
-	err = wait.PollImmediate(100*time.Millisecond, informerSyncTimeout, func() (bool, error) {
+	err = wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, informerSyncTimeout, true, func(context.Context) (bool, error) {
 		logger.V(8).Info("Waiting for queue to have 1 item", "length", manager.queue.Len())
 		return manager.queue.Len() == 1, nil
 	})

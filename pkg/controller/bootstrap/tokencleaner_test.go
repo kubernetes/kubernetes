@@ -104,6 +104,8 @@ func TestCleanerNotExpired(t *testing.T) {
 }
 
 func TestCleanerExpiredAt(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	logger := tCtx.Logger()
 	cleaner, cl, secrets, err := newTokenCleaner(t)
 	if err != nil {
 		t.Fatalf("error creating TokenCleaner: %v", err)
@@ -112,7 +114,7 @@ func TestCleanerExpiredAt(t *testing.T) {
 	secret := newTokenSecret("tokenID", "tokenSecret")
 	addSecretExpiration(secret, timeString(2*time.Second))
 	secrets.Informer().GetIndexer().Add(secret)
-	cleaner.enqueueSecrets(secret)
+	cleaner.enqueueSecrets(logger, secret)
 	expected := []core.Action{}
 	verifyFunc := func() {
 		cleaner.processNextWorkItem(context.TODO())
@@ -125,14 +127,14 @@ func TestCleanerExpiredAt(t *testing.T) {
 		t.Errorf("not using the queue, the length should be 0, now: %v", cleaner.queue.Len())
 	}
 
-	var conditionFunc = func() (bool, error) {
+	var conditionFunc = func(context.Context) (bool, error) {
 		if cleaner.queue.Len() == 1 {
 			return true, nil
 		}
 		return false, nil
 	}
 
-	err = wait.Poll(100*time.Millisecond, wait.ForeverTestTimeout, conditionFunc)
+	err = wait.PollUntilContextTimeout(tCtx, 100*time.Millisecond, wait.ForeverTestTimeout, false, conditionFunc)
 	if err != nil {
 		t.Fatalf("secret is put back into the queue, the queue length should be 1, error: %v\n", err)
 	}

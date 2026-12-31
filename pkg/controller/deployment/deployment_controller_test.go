@@ -419,7 +419,7 @@ func TestPodDeletionEnqueuesRecreateDeployment(t *testing.T) {
 				t.Fatalf("error creating Deployment controller: %v", err)
 			}
 			enqueued := false
-			c.enqueueDeployment = func(d *apps.Deployment) {
+			c.enqueueDeployment = func(_ klog.Logger, d *apps.Deployment) {
 				if d.Name == "foo" {
 					enqueued = true
 				}
@@ -459,7 +459,7 @@ func TestPodDeletionPartialReplicaSetOwnershipEnqueueRecreateDeployment(t *testi
 		t.Fatalf("error creating Deployment controller: %v", err)
 	}
 	enqueued := false
-	c.enqueueDeployment = func(d *apps.Deployment) {
+	c.enqueueDeployment = func(_ klog.Logger, d *apps.Deployment) {
 		if d.Name == "foo" {
 			enqueued = true
 		}
@@ -600,7 +600,7 @@ func TestGetPodMapForReplicaSets(t *testing.T) {
 	defer close(stopCh)
 	informers.StartWithContext(ctx)
 
-	podMap, err := c.getPodMapForDeployment(d, f.rsLister)
+	podMap, err := c.getPodMapForDeployment(ctx, d, f.rsLister)
 	if err != nil {
 		t.Fatalf("getPodMapForDeployment() error: %v", err)
 	}
@@ -1008,7 +1008,7 @@ func BenchmarkGetPodMapForDeployment(b *testing.B) {
 			b.ReportAllocs()
 			b.ResetTimer()
 			for n := 0; n < b.N; n++ {
-				m, err := c.getPodMapForDeployment(d, f.rsLister)
+				m, err := c.getPodMapForDeployment(ctx, d, f.rsLister)
 				if err != nil {
 					b.Fatalf("getPodMapForDeployment() error: %v", err)
 				}

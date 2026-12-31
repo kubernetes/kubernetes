@@ -99,7 +99,7 @@ type X509TemplateMapper interface {
 	// workqueue in case it depends on some external conditions that might only
 	// be fullfiled after a PCR was created.
 	// This helps us deal with Kubernetes' eventual consistency.
-	HookEvents(workqueue.TypedRateLimitingInterface[types.NamespacedName])
+	HookEvents(klog.Logger, workqueue.TypedRateLimitingInterface[types.NamespacedName])
 	// WaitUntilReady is called from within the PodCertsSignerController.Run() method
 	// to wait for anything that the template mapper might need before the first call
 	// of MapPodCertRequestToX509Template().
@@ -198,17 +198,18 @@ func NewPodCertificatesSigner(
 	c.eventBroadcaster = record.NewBroadcaster(record.WithContext(ctx))
 	c.eventRecorder = c.eventBroadcaster.NewRecorder(scheme.Scheme, corev1.EventSource{Component: c.Name()})
 
-	certTemplateMapper.HookEvents(c.queue)
+	logger := klog.FromContext(ctx)
+	certTemplateMapper.HookEvents(logger, c.queue)
 
-	_, _ = podCertRequestsInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+	_, _ = podCertRequestsInformer.AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		// PCR objects are immutable so we only really ever care about them being added
-		AddFunc: func(obj any) { c.enqueue(obj) },
-	})
+		AddFunc: func(obj any) { c.enqueue(logger, obj) },
+	}, cache.HandlerOptions{Logger: &logger})
 
 	return c, nil
 }
 
-func (s *PodCertsSignerController) enqueue(obj any) {
+func (s *PodCertsSignerController) enqueue(logger klog.Logger, obj any) {
 	pcr, ok := obj.(*certv1.PodCertificateRequest)
 	if !ok {
 		panic(fmt.Errorf("unexpected object type: %T", obj))
@@ -220,7 +221,7 @@ func (s *PodCertsSignerController) enqueue(obj any) {
 
 	objRef, err := cache.ObjectToName(pcr)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to get object name", "pcr", klog.KObj(pcr))
 		return
 	}
 	s.queue.Add(objRef.AsNamespacedName())
@@ -282,7 +283,7 @@ func (s *PodCertsSignerController) processNextWorkItem(ctx context.Context) bool
 	ctx = klog.NewContext(ctx, logger)
 
 	if err := s.syncPodCertificateRequest(ctx, key); err != nil {
-		utilruntime.HandleError(fmt.Errorf("syncing %q failed: %w", key, err))
+		utilruntime.HandleErrorWithContext(ctx, err, "Syncing PodCertificateRequest failed")
 		s.queue.AddRateLimited(key)
 		return true
 	}
@@ -411,8 +412,8 @@ func NewKubeServiceCATemplateMapper(
 	}
 }
 
-func (m *KubeServiceCATemplateMapper) HookEvents(q workqueue.TypedRateLimitingInterface[types.NamespacedName]) {
-	_, _ = m.serviceInformer.AddEventHandler(cache.ResourceEventHandlerFuncs{
+func (m *KubeServiceCATemplateMapper) HookEvents(logger klog.Logger, q workqueue.TypedRateLimitingInterface[types.NamespacedName]) {
+	_, _ = m.serviceInformer.AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
 		AddFunc: func(obj any) {
 			svc := obj.(metav1.Object)
 			m.enqueueForService(q, svc)
@@ -430,7 +431,7 @@ func (m *KubeServiceCATemplateMapper) HookEvents(q workqueue.TypedRateLimitingIn
 			m.enqueueForService(q, newSvc)
 
 		},
-	})
+	}, cache.HandlerOptions{Logger: &logger})
 }
 
 func (m *KubeServiceCATemplateMapper) enqueueForService(q workqueue.TypedRateLimitingInterface[types.NamespacedName], svc metav1.Object) {

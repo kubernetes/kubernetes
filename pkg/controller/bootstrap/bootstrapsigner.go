@@ -121,7 +121,7 @@ func NewSigner(ctx context.Context, cl clientset.Interface, secrets informers.Se
 				case *v1.ConfigMap:
 					return t.Name == options.ConfigMapName && t.Namespace == options.ConfigMapNamespace
 				default:
-					utilruntime.HandleError(fmt.Errorf("object passed to %T that is not expected: %T", e, obj))
+					utilruntime.HandleErrorWithLogger(logger, nil, "Object passed to handler is not expected", "handler", fmt.Sprintf("%T", e), "object", fmt.Sprintf("%T", obj))
 					return false
 				}
 			},
@@ -143,7 +143,7 @@ func NewSigner(ctx context.Context, cl clientset.Interface, secrets informers.Se
 				case *v1.Secret:
 					return t.Type == bootstrapapi.SecretTypeBootstrapToken && t.Namespace == e.secretNamespace
 				default:
-					utilruntime.HandleError(fmt.Errorf("object passed to %T that is not expected: %T", e, obj))
+					utilruntime.HandleErrorWithLogger(logger, nil, "Object passed to handler is not expected", "handler", fmt.Sprintf("%T", e), "object", fmt.Sprintf("%T", obj))
 					return false
 				}
 			},
@@ -203,7 +203,7 @@ func (e *Signer) serviceConfigMapQueue(ctx context.Context) {
 // signConfigMap computes the signatures on our latest cached objects and writes
 // back if necessary.
 func (e *Signer) signConfigMap(ctx context.Context) {
-	origCM := e.getConfigMap()
+	origCM := e.getConfigMap(ctx)
 
 	if origCM == nil {
 		return
@@ -237,7 +237,7 @@ func (e *Signer) signConfigMap(ctx context.Context) {
 	for tokenID, tokenValue := range tokens {
 		sig, err := jws.ComputeDetachedSignature(content, tokenID, tokenValue)
 		if err != nil {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithContext(ctx, err, "Computing signature failed", "tokenID", tokenID)
 		}
 
 		// Check to see if this signature is changed or new.
@@ -269,14 +269,14 @@ func (e *Signer) updateConfigMap(ctx context.Context, cm *v1.ConfigMap) {
 }
 
 // getConfigMap gets the ConfigMap we are interested in
-func (e *Signer) getConfigMap() *v1.ConfigMap {
+func (e *Signer) getConfigMap(ctx context.Context) *v1.ConfigMap {
 	configMap, err := e.configMapLister.ConfigMaps(e.configMapNamespace).Get(e.configMapName)
 
 	// If we can't get the configmap just return nil. The resync will eventually
 	// sync things up.
 	if err != nil {
 		if !apierrors.IsNotFound(err) {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithContext(ctx, err, "Failed to get ConfigMap")
 		}
 		return nil
 	}
@@ -284,10 +284,10 @@ func (e *Signer) getConfigMap() *v1.ConfigMap {
 	return configMap
 }
 
-func (e *Signer) listSecrets() []*v1.Secret {
+func (e *Signer) listSecrets(ctx context.Context) []*v1.Secret {
 	secrets, err := e.secretLister.Secrets(e.secretNamespace).List(labels.Everything())
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithContext(ctx, err, "Failed to list secrets")
 		return nil
 	}
 
@@ -304,7 +304,7 @@ func (e *Signer) listSecrets() []*v1.Secret {
 // valid for signing.
 func (e *Signer) getTokens(ctx context.Context) map[string]string {
 	ret := map[string]string{}
-	secretObjs := e.listSecrets()
+	secretObjs := e.listSecrets(ctx)
 	for _, secret := range secretObjs {
 		tokenID, tokenSecret, ok := validateSecretForSigning(ctx, secret)
 		if !ok {

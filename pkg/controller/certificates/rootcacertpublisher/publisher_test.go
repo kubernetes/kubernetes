@@ -150,12 +150,12 @@ func TestConfigMapCreation(t *testing.T) {
 
 			if tc.DeletedConfigMap != nil {
 				cmStore.Delete(tc.DeletedConfigMap)
-				controller.configMapDeleted(tc.DeletedConfigMap)
+				controller.configMapDeleted(tCtx.Logger(), tc.DeletedConfigMap)
 			}
 
 			if tc.UpdatedConfigMap != nil {
 				cmStore.Add(tc.UpdatedConfigMap)
-				controller.configMapUpdated(nil, tc.UpdatedConfigMap)
+				controller.configMapUpdated(tCtx.Logger(), nil, tc.UpdatedConfigMap)
 			}
 			for controller.queue.Len() != 0 {
 				controller.processNextWorkItem(tCtx)

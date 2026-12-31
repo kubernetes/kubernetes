@@ -28,6 +28,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/types"
 	utilruntime "k8s.io/apimachinery/pkg/util/runtime"
+	"k8s.io/klog/v2"
 )
 
 type dotVertex struct {
@@ -137,11 +138,11 @@ namespace=%v
 }
 
 // NewDOTVertex creates a new dotVertex.
-func NewDOTVertex(node *node) *dotVertex {
+func NewDOTVertex(logger klog.Logger, node *node) *dotVertex {
 	gv, err := schema.ParseGroupVersion(node.identity.APIVersion)
 	if err != nil {
 		// this indicates a bad data serialization that should be prevented during storage of the API
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to parse group version", "apiVersion", node.identity.APIVersion)
 	}
 	return &dotVertex{
 		uid:                node.identity.UID,
@@ -155,11 +156,11 @@ func NewDOTVertex(node *node) *dotVertex {
 }
 
 // NewMissingdotVertex creates a new dotVertex.
-func NewMissingdotVertex(ownerRef metav1.OwnerReference) *dotVertex {
+func NewMissingdotVertex(logger klog.Logger, ownerRef metav1.OwnerReference) *dotVertex {
 	gv, err := schema.ParseGroupVersion(ownerRef.APIVersion)
 	if err != nil {
 		// this indicates a bad data serialization that should be prevented during storage of the API
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithLogger(logger, err, "Failed to parse group version", "apiVersion", ownerRef.APIVersion)
 	}
 	return &dotVertex{
 		uid:              ownerRef.UID,
@@ -169,11 +170,11 @@ func NewMissingdotVertex(ownerRef metav1.OwnerReference) *dotVertex {
 	}
 }
 
-func (m *concurrentUIDToNode) ToDOTNodesAndEdges() ([]*dotVertex, []dotEdge) {
+func (m *concurrentUIDToNode) ToDOTNodesAndEdges(logger klog.Logger) ([]*dotVertex, []dotEdge) {
 	m.uidToNodeLock.Lock()
 	defer m.uidToNodeLock.Unlock()
 
-	return toDOTNodesAndEdges(m.uidToNode)
+	return toDOTNodesAndEdges(logger, m.uidToNode)
 }
 
 type dotEdge struct {
@@ -186,7 +187,7 @@ func (e dotEdge) MarshalDOT(w io.Writer) error {
 	return err
 }
 
-func toDOTNodesAndEdges(uidToNode map[types.UID]*node) ([]*dotVertex, []dotEdge) {
+func toDOTNodesAndEdges(logger klog.Logger, uidToNode map[types.UID]*node) ([]*dotVertex, []dotEdge) {
 	nodes := []*dotVertex{}
 	edges := []dotEdge{}
 
@@ -198,7 +199,7 @@ func toDOTNodesAndEdges(uidToNode map[types.UID]*node) ([]*dotVertex, []dotEdge)
 		if node.dependentsLength() == 0 && len(node.getOwners()) == 0 {
 			continue
 		}
-		vertex := NewDOTVertex(node)
+		vertex := NewDOTVertex(logger, node)
 		uidToVertex[node.identity.UID] = vertex
 		nodes = append(nodes, vertex)
 	}
@@ -207,7 +208,7 @@ func toDOTNodesAndEdges(uidToNode map[types.UID]*node) ([]*dotVertex, []dotEdge)
 		for _, ownerRef := range node.getOwners() {
 			currOwnerVertex, ok := uidToVertex[ownerRef.UID]
 			if !ok {
-				currOwnerVertex = NewMissingdotVertex(ownerRef)
+				currOwnerVertex = NewMissingdotVertex(logger, ownerRef)
 				uidToVertex[node.identity.UID] = currOwnerVertex
 				nodes = append(nodes, currOwnerVertex)
 			}
@@ -226,14 +227,14 @@ func toDOTNodesAndEdges(uidToNode map[types.UID]*node) ([]*dotVertex, []dotEdge)
 	return nodes, edges
 }
 
-func (m *concurrentUIDToNode) ToDOTNodesAndEdgesForObj(uids ...types.UID) ([]*dotVertex, []dotEdge) {
+func (m *concurrentUIDToNode) ToDOTNodesAndEdgesForObj(logger klog.Logger, uids ...types.UID) ([]*dotVertex, []dotEdge) {
 	m.uidToNodeLock.Lock()
 	defer m.uidToNodeLock.Unlock()
 
-	return toDOTNodesAndEdgesForObj(m.uidToNode, uids...)
+	return toDOTNodesAndEdgesForObj(logger, m.uidToNode, uids...)
 }
 
-func toDOTNodesAndEdgesForObj(uidToNode map[types.UID]*node, uids ...types.UID) ([]*dotVertex, []dotEdge) {
+func toDOTNodesAndEdgesForObj(logger klog.Logger, uidToNode map[types.UID]*node, uids ...types.UID) ([]*dotVertex, []dotEdge) {
 	uidsToCheck := append([]types.UID{}, uids...)
 	interestingNodes := map[types.UID]*node{}
 
@@ -269,7 +270,7 @@ func toDOTNodesAndEdgesForObj(uidToNode map[types.UID]*node, uids ...types.UID) 
 		}
 	}
 
-	return toDOTNodesAndEdges(interestingNodes)
+	return toDOTNodesAndEdges(logger, interestingNodes)
 }
 
 // NewDebugHandler creates a new debugHTTPHandler.
@@ -317,6 +318,7 @@ func (h *debugHTTPHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		return
 	}
 
+	logger := klog.FromContext(req.Context())
 	var nodes []*dotVertex
 	var edges []dotEdge
 	if uidStrings := req.URL.Query()["uid"]; len(uidStrings) > 0 {
@@ -324,10 +326,10 @@ func (h *debugHTTPHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		for _, uidString := range uidStrings {
 			uids = append(uids, types.UID(uidString))
 		}
-		nodes, edges = h.controller.dependencyGraphBuilder.uidToNode.ToDOTNodesAndEdgesForObj(uids...)
+		nodes, edges = h.controller.dependencyGraphBuilder.uidToNode.ToDOTNodesAndEdgesForObj(logger, uids...)
 
 	} else {
-		nodes, edges = h.controller.dependencyGraphBuilder.uidToNode.ToDOTNodesAndEdges()
+		nodes, edges = h.controller.dependencyGraphBuilder.uidToNode.ToDOTNodesAndEdges(logger)
 	}
 
 	b := bytes.NewBuffer(nil)

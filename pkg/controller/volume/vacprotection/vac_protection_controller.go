@@ -254,7 +254,7 @@ func (c *Controller) processNextWorkItem(ctx context.Context) bool {
 		return true
 	}
 
-	utilruntime.HandleError(fmt.Errorf("VAC %v failed with : %w", vacKey, err))
+	utilruntime.HandleErrorWithContext(ctx, err, "VAC processing failed", "VAC", klog.KRef("", vacKey))
 	c.queue.AddRateLimited(vacKey)
 
 	return true
@@ -347,7 +347,7 @@ func (c *Controller) isBeingUsed(ctx context.Context, vac *storagev1.VolumeAttri
 func (c *Controller) vacAddedUpdated(logger klog.Logger, obj interface{}) {
 	vac, ok := obj.(*storagev1.VolumeAttributesClass)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("VAC informer returned non-VAC object: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "VAC informer returned non-VAC object", "object", obj)
 		return
 	}
 	logger.V(4).Info("Got event on VAC", "VAC", klog.KObj(vac))
@@ -361,7 +361,7 @@ func (c *Controller) vacAddedUpdated(logger klog.Logger, obj interface{}) {
 func (c *Controller) pvcDeleted(logger klog.Logger, obj interface{}) {
 	pvc, ok := obj.(*v1.PersistentVolumeClaim)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("PVC informer returned non-PVC object: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "PVC informer returned non-PVC object", "object", obj)
 		return
 	}
 	logger.V(4).Info("Got event on PVC", "PVC", klog.KObj(pvc))
@@ -375,12 +375,12 @@ func (c *Controller) pvcDeleted(logger klog.Logger, obj interface{}) {
 func (c *Controller) pvcUpdated(logger klog.Logger, old, new interface{}) {
 	oldPVC, ok := old.(*v1.PersistentVolumeClaim)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("PVC informer returned non-PVC object: %#v", old))
+		utilruntime.HandleErrorWithLogger(logger, nil, "PVC informer returned non-PVC object", "object", old)
 		return
 	}
 	newPVC, ok := new.(*v1.PersistentVolumeClaim)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("PVC informer returned non-PVC object: %#v", new))
+		utilruntime.HandleErrorWithLogger(logger, nil, "PVC informer returned non-PVC object", "object", new)
 		return
 	}
 
@@ -396,12 +396,12 @@ func (c *Controller) pvcUpdated(logger klog.Logger, old, new interface{}) {
 func (c *Controller) pvUpdated(logger klog.Logger, old, new interface{}) {
 	oldPV, ok := old.(*v1.PersistentVolume)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("PV informer returned non-PV object: %#v", old))
+		utilruntime.HandleErrorWithLogger(logger, nil, "PV informer returned non-PV object", "object", old)
 		return
 	}
 	newPV, ok := new.(*v1.PersistentVolume)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("PV informer returned non-PV object: %#v", new))
+		utilruntime.HandleErrorWithLogger(logger, nil, "PV informer returned non-PV object", "object", new)
 		return
 	}
 
@@ -416,7 +416,7 @@ func (c *Controller) pvUpdated(logger klog.Logger, old, new interface{}) {
 func (c *Controller) pvDeleted(logger klog.Logger, obj interface{}) {
 	pv, ok := obj.(*v1.PersistentVolume)
 	if !ok {
-		utilruntime.HandleError(fmt.Errorf("PV informer returned non-PV object: %#v", obj))
+		utilruntime.HandleErrorWithLogger(logger, nil, "PV informer returned non-PV object", "object", obj)
 		return
 	}
 	logger.V(4).Info("Got event on PV", "PV", klog.KObj(pv))

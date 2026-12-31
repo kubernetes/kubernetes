@@ -125,7 +125,7 @@ func NewStatefulSetController(
 	// Register metrics
 	metrics.Register()
 	if err := history.AddControllerRevisionControllerIndexer(revInformer.Informer()); err != nil {
-		utilruntime.HandleError(fmt.Errorf("unable to add controller revision controller indexer: %w", err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Unable to add controller revision controller indexer")
 	}
 
 	var consistencyStore consistencyutil.ConsistencyStore
@@ -391,7 +391,7 @@ func (ssc *StatefulSetController) deletePod(logger klog.Logger, obj interface{})
 // NOTE: Returned Pods are pointers to objects from the cache.
 // If you need to modify one, you need to copy it first.
 func (ssc *StatefulSetController) getPodsForStatefulSet(ctx context.Context, set *apps.StatefulSet, selector labels.Selector) ([]*v1.Pod, error) {
-	podsForSts, err := controller.FilterPodsByOwner(ssc.podIndexer, &set.ObjectMeta, "StatefulSet", true)
+	podsForSts, err := controller.FilterPodsByOwner(ctx, ssc.podIndexer, &set.ObjectMeta, "StatefulSet", true)
 	if err != nil {
 		return nil, err
 	}

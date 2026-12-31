@@ -253,7 +253,7 @@ func TestSyncEndpoints(t *testing.T) {
 
 			numInitialActions := len(tc.endpointSlices)
 			// Wait for the expected event show up in test "Endpoints with 1001 addresses - 1 should not be mirrored"
-			err = wait.PollImmediate(time.Millisecond*100, wait.ForeverTestTimeout, func() (done bool, err error) {
+			err = wait.PollUntilContextTimeout(syncCtx, time.Millisecond*100, wait.ForeverTestTimeout, true, func(context.Context) (done bool, err error) {
 				actions := client.Actions()
 				numExtraActions := len(actions) - numInitialActions
 				if numExtraActions != tc.expectedNumActions {

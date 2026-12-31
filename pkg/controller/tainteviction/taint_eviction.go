@@ -255,11 +255,11 @@ func New(ctx context.Context, c clientset.Interface, podInformer corev1informers
 	}
 
 	_, err = nodeInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: controllerutil.CreateAddNodeHandler(func(node *v1.Node) error {
+		AddFunc: controllerutil.CreateAddNodeHandler(logger, func(node *v1.Node) error {
 			tm.NodeUpdated(nil, node)
 			return nil
 		}),
-		UpdateFunc: controllerutil.CreateUpdateNodeHandler(func(oldNode, newNode *v1.Node) error {
+		UpdateFunc: controllerutil.CreateUpdateNodeHandler(logger, func(oldNode, newNode *v1.Node) error {
 			tm.NodeUpdated(oldNode, newNode)
 			return nil
 		}),
@@ -500,7 +500,7 @@ func (tc *Controller) handlePodUpdate(ctx context.Context, podUpdate podUpdateIt
 			tc.cancelWorkWithEvent(logger, podNamespacedName)
 			return
 		}
-		utilruntime.HandleError(fmt.Errorf("could not get pod %s/%s: %v", podUpdate.podName, podUpdate.podNamespace, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Could not get pod", "pod", klog.KRef(podUpdate.podNamespace, podUpdate.podName))
 		return
 	}
 
@@ -542,7 +542,7 @@ func (tc *Controller) handleNodeUpdate(ctx context.Context, nodeUpdate nodeUpdat
 			delete(tc.taintedNodes, nodeUpdate.nodeName)
 			return
 		}
-		utilruntime.HandleError(fmt.Errorf("cannot get node %s: %v", nodeUpdate.nodeName, err))
+		utilruntime.HandleErrorWithLogger(logger, err, "Cannot get node", "node", klog.KRef("", nodeUpdate.nodeName))
 		return
 	}
 

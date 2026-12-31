@@ -91,6 +91,9 @@ type timestampedScaleEvent struct {
 // in the system with the actual deployments/replication controllers they
 // control.
 type HorizontalController struct {
+	// logger is used by informer event handlers, which have no context.
+	logger klog.Logger
+
 	scaleNamespacer scaleclient.ScalesGetter
 	hpaNamespacer   autoscalingclient.HorizontalPodAutoscalersGetter
 	mapper          apimeta.RESTMapper
@@ -166,6 +169,7 @@ func NewHorizontalController(
 	}
 
 	hpaController := &HorizontalController{
+		logger:                       logger,
 		eventRecorder:                recorder,
 		scaleNamespacer:              scaleNamespacer,
 		hpaNamespacer:                hpaNamespacer,
@@ -278,7 +282,7 @@ func (a *HorizontalController) updateHPA(oldObj, curObj interface{}) {
 func (a *HorizontalController) enqueueRateLimited(obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %+v: %w", obj, err))
+		utilruntime.HandleErrorWithLogger(a.logger, err, "Couldn't get key for object", "object", obj)
 		return
 	}
 	a.queue.AddRateLimited(key)
@@ -288,7 +292,7 @@ func (a *HorizontalController) enqueueRateLimited(obj interface{}) {
 func (a *HorizontalController) enqueueHPA(obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %+v: %w", obj, err))
+		utilruntime.HandleErrorWithLogger(a.logger, err, "Couldn't get key for object", "object", obj)
 		return
 	}
 
@@ -310,7 +314,7 @@ func (a *HorizontalController) enqueueHPA(obj interface{}) {
 func (a *HorizontalController) deleteHPA(obj interface{}) {
 	key, err := controller.KeyFunc(obj)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("couldn't get key for object %+v: %w", obj, err))
+		utilruntime.HandleErrorWithLogger(a.logger, err, "Couldn't get key for object", "object", obj)
 		return
 	}
 
@@ -353,7 +357,7 @@ func (a *HorizontalController) processNextWorkItem(ctx context.Context) bool {
 
 	deleted, err := a.reconcileKey(ctx, key)
 	if err != nil {
-		utilruntime.HandleError(err)
+		utilruntime.HandleErrorWithContext(ctx, err, "Error reconciling HPA", "key", key)
 	}
 	// Add request processing HPA to queue with resyncPeriod delay.
 	// Requests are always added to queue with resyncPeriod delay. If there's already request
@@ -851,7 +855,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "FailedGetScale", err.Error())
 		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionFalse, "FailedGetScale", "the HPA controller was unable to get the target's current scale: %v", err)
 		if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithContext(ctx, err, "Failed to update HPA status", "HPA", klog.KObj(hpa))
 		}
 		return fmt.Errorf("invalid API version in scale target reference: %v%w", err, errSpec)
 	}
@@ -861,12 +865,12 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		Kind:  hpa.Spec.ScaleTargetRef.Kind,
 	}
 
-	mappings, err := a.mapper.RESTMappings(targetGK)
+	mappings, err := apimeta.ToRESTMapperWithContext(a.mapper).RESTMappingsWithContext(ctx, targetGK)
 	if err != nil {
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "FailedGetScale", err.Error())
 		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionFalse, "FailedGetScale", "the HPA controller was unable to get the target's current scale: %v", err)
 		if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithContext(ctx, err, "Failed to update HPA status", "HPA", klog.KObj(hpa))
 		}
 		return fmt.Errorf("unable to determine resource for scale target reference: %w", err)
 	}
@@ -876,7 +880,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		a.eventRecorder.Event(hpa, v1.EventTypeWarning, "FailedGetScale", err.Error())
 		setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionFalse, "FailedGetScale", "the HPA controller was unable to get the target's current scale: %v", err)
 		if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
-			utilruntime.HandleError(err)
+			utilruntime.HandleErrorWithContext(ctx, err, "Failed to update HPA status", "HPA", klog.KObj(hpa))
 		}
 		return fmt.Errorf("failed to query scale subresource for %s: %w", reference, err)
 	}
@@ -943,7 +947,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 		if err != nil && metricDesiredReplicas == -1 {
 			a.setCurrentReplicasAndMetricsInStatus(hpa, currentReplicas, metricStatuses)
 			if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
-				utilruntime.HandleError(err)
+				utilruntime.HandleErrorWithContext(ctx, err, "Failed to update HPA status", "HPA", klog.KObj(hpa))
 			}
 			a.eventRecorder.Event(hpa, v1.EventTypeWarning, "FailedComputeMetricsReplicas", err.Error())
 			return fmt.Errorf("failed to compute desired number of replicas based on listed metrics for %s: %w", reference, err)
@@ -1009,7 +1013,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 				// Update our scale object to the latest version for the next attempt.
 				scale = latestScale
 			} else {
-				utilruntime.HandleError(fmt.Errorf("error getting latest scale for %s during conflict retry: %w", reference, getErr))
+				utilruntime.HandleErrorWithContext(ctx, getErr, "Error getting latest scale during conflict retry", "reference", reference)
 			}
 
 			// Return the original update error to be checked by RetryOnConflict.
@@ -1022,7 +1026,7 @@ func (a *HorizontalController) reconcileAutoscaler(ctx context.Context, hpaShare
 			setCondition(hpa, autoscalingv2.AbleToScale, v1.ConditionFalse, "FailedUpdateScale", "the HPA controller was unable to update the target scale: %v", err)
 			a.setCurrentReplicasAndMetricsInStatus(hpa, currentReplicas, metricStatuses)
 			if err := a.updateStatusIfNeeded(ctx, hpaStatusOriginal, hpa); err != nil {
-				utilruntime.HandleError(err)
+				utilruntime.HandleErrorWithContext(ctx, err, "Failed to update HPA status", "HPA", klog.KObj(hpa))
 			}
 			return fmt.Errorf("failed to rescale %s: %w", reference, err)
 		}

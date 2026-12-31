@@ -136,7 +136,7 @@ func NewExpandController(
 
 	logger := klog.FromContext(ctx)
 	_, err := pvcInformer.Informer().AddEventHandlerWithOptions(cache.ResourceEventHandlerFuncs{
-		AddFunc: expc.enqueuePVC,
+		AddFunc: func(obj interface{}) { expc.enqueuePVC(logger, obj) },
 		UpdateFunc: func(old, new interface{}) {
 			oldPVC, ok := old.(*v1.PersistentVolumeClaim)
 			if !ok {
@@ -155,10 +155,10 @@ func NewExpandController(
 			// 1. User has increased PVC's request capacity --> volume needs to be expanded
 			// 2. PVC status capacity has been expanded --> claim's bound PV has likely recently gone through filesystem resize, so remove AnnPreResizeCapacity annotation from PV
 			if newReq.Cmp(oldReq) > 0 || newCap.Cmp(oldCap) > 0 {
-				expc.enqueuePVC(new)
+				expc.enqueuePVC(logger, new)
 			}
 		},
-		DeleteFunc: expc.enqueuePVC,
+		DeleteFunc: func(obj interface{}) { expc.enqueuePVC(logger, obj) },
 	}, cache.HandlerOptions{Logger: &logger})
 	if err != nil {
 		return nil, fmt.Errorf("could not add pvc event handler: %w", err)
@@ -167,7 +167,7 @@ func NewExpandController(
 	return expc, nil
 }
 
-func (expc *expandController) enqueuePVC(obj interface{}) {
+func (expc *expandController) enqueuePVC(logger klog.Logger, obj interface{}) {
 	pvc, ok := obj.(*v1.PersistentVolumeClaim)
 	if !ok {
 		return
@@ -176,7 +176,7 @@ func (expc *expandController) enqueuePVC(obj interface{}) {
 	if pvc.Status.Phase == v1.ClaimBound {
 		key, err := cache.DeletionHandlingMetaNamespaceKeyFunc(pvc)
 		if err != nil {
-			runtime.HandleError(fmt.Errorf("couldn't get key for object %#v: %v", pvc, err))
+			runtime.HandleErrorWithLogger(logger, err, "Couldn't get key for object", "pvc", klog.KObj(pvc))
 			return
 		}
 		expc.queue.Add(key)
@@ -196,7 +196,7 @@ func (expc *expandController) processNextWorkItem(ctx context.Context) bool {
 		return true
 	}
 
-	runtime.HandleError(fmt.Errorf("%v failed with : %v", key, err))
+	runtime.HandleErrorWithContext(ctx, err, "Sync failed", "key", key)
 	expc.queue.AddRateLimited(key)
 
 	return true

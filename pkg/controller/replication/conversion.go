@@ -75,7 +75,7 @@ func (i conversionInformer) AddEventHandlerWithOptions(handler cache.ResourceEve
 	if options.Logger == nil {
 		options.Logger = &i.logger
 	}
-	return i.SharedIndexInformer.AddEventHandlerWithOptions(conversionEventHandler{handler}, options)
+	return i.SharedIndexInformer.AddEventHandlerWithOptions(conversionEventHandler{handler: handler, logger: *options.Logger}, options)
 }
 
 func (i conversionInformer) AddEventHandler(handler cache.ResourceEventHandler) (cache.ResourceEventHandlerRegistration, error) {
@@ -132,12 +132,13 @@ func (l conversionNamespaceLister) Get(name string) (*apps.ReplicaSet, error) {
 
 type conversionEventHandler struct {
 	handler cache.ResourceEventHandler
+	logger  klog.Logger
 }
 
 func (h conversionEventHandler) OnAdd(obj interface{}, isInInitialList bool) {
 	rs, err := convertRCtoRS(obj.(*v1.ReplicationController), nil)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("dropping RC OnAdd event: can't convert object %#v to RS: %v", obj, err))
+		utilruntime.HandleErrorWithLogger(h.logger, err, "Dropping RC OnAdd event: can't convert object to RS", "object", obj)
 		return
 	}
 	h.handler.OnAdd(rs, isInInitialList)
@@ -146,12 +147,12 @@ func (h conversionEventHandler) OnAdd(obj interface{}, isInInitialList bool) {
 func (h conversionEventHandler) OnUpdate(oldObj, newObj interface{}) {
 	oldRS, err := convertRCtoRS(oldObj.(*v1.ReplicationController), nil)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("dropping RC OnUpdate event: can't convert old object %#v to RS: %v", oldObj, err))
+		utilruntime.HandleErrorWithLogger(h.logger, err, "Dropping RC OnUpdate event: can't convert old object to RS", "object", oldObj)
 		return
 	}
 	newRS, err := convertRCtoRS(newObj.(*v1.ReplicationController), nil)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("dropping RC OnUpdate event: can't convert new object %#v to RS: %v", newObj, err))
+		utilruntime.HandleErrorWithLogger(h.logger, err, "Dropping RC OnUpdate event: can't convert new object to RS", "object", newObj)
 		return
 	}
 	h.handler.OnUpdate(oldRS, newRS)
@@ -163,17 +164,17 @@ func (h conversionEventHandler) OnDelete(obj interface{}) {
 		// Convert the Obj inside DeletedFinalStateUnknown.
 		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("dropping RC OnDelete event: couldn't get object from tombstone %+v", obj))
+			utilruntime.HandleErrorWithLogger(h.logger, nil, "Dropping RC OnDelete event: couldn't get object from tombstone", "object", obj)
 			return
 		}
 		rc, ok = tombstone.Obj.(*v1.ReplicationController)
 		if !ok {
-			utilruntime.HandleError(fmt.Errorf("dropping RC OnDelete event: tombstone contained object that is not a RC %#v", obj))
+			utilruntime.HandleErrorWithLogger(h.logger, nil, "Dropping RC OnDelete event: tombstone contained object that is not a RC", "object", obj)
 			return
 		}
 		rs, err := convertRCtoRS(rc, nil)
 		if err != nil {
-			utilruntime.HandleError(fmt.Errorf("dropping RC OnDelete event: can't convert object %#v to RS: %v", obj, err))
+			utilruntime.HandleErrorWithLogger(h.logger, err, "Dropping RC OnDelete event: can't convert object to RS", "object", obj)
 			return
 		}
 		h.handler.OnDelete(cache.DeletedFinalStateUnknown{Key: tombstone.Key, Obj: rs})
@@ -183,7 +184,7 @@ func (h conversionEventHandler) OnDelete(obj interface{}) {
 	// It's a regular RC object.
 	rs, err := convertRCtoRS(rc, nil)
 	if err != nil {
-		utilruntime.HandleError(fmt.Errorf("dropping RC OnDelete event: can't convert object %#v to RS: %v", obj, err))
+		utilruntime.HandleErrorWithLogger(h.logger, err, "Dropping RC OnDelete event: can't convert object to RS", "object", obj)
 		return
 	}
 	h.handler.OnDelete(rs)

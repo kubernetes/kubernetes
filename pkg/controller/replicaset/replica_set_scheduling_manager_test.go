@@ -597,7 +597,7 @@ func TestEnqueueReplicaSetForPodGroup(t *testing.T) {
 				t.Fatalf("adding ReplicaSet to informer: %v", err)
 			}
 
-			rsc.enqueueReplicaSetForPodGroup(tc.obj)
+			rsc.enqueueReplicaSetForPodGroup(ktesting.Init(t).Logger(), tc.obj)
 
 			if got := rsc.queue.Len(); got != tc.wantLen {
 				t.Fatalf("queue length = %d, want %d", got, tc.wantLen)
@@ -700,7 +700,7 @@ func TestEnqueueWorkloadReplicaSets(t *testing.T) {
 			}
 			workload := newWorkload("inference-workload", metav1.NamespaceDefault, 1, tc.workloadOwners...)
 
-			rsc.enqueueWorkloadReplicaSets(workload)
+			rsc.enqueueWorkloadReplicaSets(ktesting.Init(t).Logger(), workload)
 
 			var gotKeys []string
 			for rsc.queue.Len() > 0 {

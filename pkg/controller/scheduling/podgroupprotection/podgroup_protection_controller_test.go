@@ -236,7 +236,8 @@ func TestObjectOf(t *testing.T) {
 	}
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
-			got := objectOf[*v1.Pod](tc.obj)
+			logger, _ := ktesting.NewTestContext(t)
+			got := objectOf[*v1.Pod](logger, tc.obj)
 			if (got != nil) != tc.want {
 				t.Errorf("objectOf() returned pod=%v, want non-nil=%v", got, tc.want)
 			}
