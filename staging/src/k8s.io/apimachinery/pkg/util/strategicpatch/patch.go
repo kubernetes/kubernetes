@@ -1182,7 +1182,7 @@ func mergePatchIntoOriginal(original, patch map[string]interface{}, schema Looku
 			merged = originalFieldValue
 		case !foundOriginal && foundPatch:
 			// list was added
-			v, keep := removeDirectives(patchFieldValue)
+			v, keep := removeDirectives(patchFieldValue, applyingPatch(mergeOptions))
 			if !keep {
 				// Shouldn't be possible since patchFieldValue is a slice
 				continue
@@ -1276,20 +1276,33 @@ func partitionMapsByPresentInList(original, partitionBy []interface{}, mergeKey 
 	return patch, serverOnly, nil
 }
 
+// applyingPatch reports whether mergeOptions are those of StrategicMergeMapPatch,
+// which applies a patch to an object, as opposed to merging patches together
+// or computing a patch.
+func applyingPatch(mergeOptions MergeOptions) bool {
+	return mergeOptions.MergeParallelList
+}
+
 // Removes directives from an object and returns value to use instead and whether
-// or not the field/index should even be kept
+// or not the field/index should even be kept.
+// keepReplace is set when a patch is applied to an object: a map with
+// "$patch: replace" is then kept without the marker, which is what replacing
+// the map gives when it exists in the original. Otherwise it is dropped.
 // May modify input
-func removeDirectives(obj interface{}) (interface{}, bool) {
+func removeDirectives(obj interface{}, keepReplace bool) (interface{}, bool) {
 	if obj == nil {
 		return obj, true
 	} else if typedV, ok := obj.(map[string]interface{}); ok {
-		if _, hasDirective := typedV[directiveMarker]; hasDirective {
-			return nil, false
+		if directive, hasDirective := typedV[directiveMarker]; hasDirective {
+			if !keepReplace || directive != replaceDirective {
+				return nil, false
+			}
+			delete(typedV, directiveMarker)
 		}
 
 		for k, v := range typedV {
 			var keep bool
-			typedV[k], keep = removeDirectives(v)
+			typedV[k], keep = removeDirectives(v, keepReplace)
 			if !keep {
 				delete(typedV, k)
 			}
@@ -1302,7 +1315,13 @@ func removeDirectives(obj interface{}) (interface{}, bool) {
 			res = []interface{}{}
 		}
 		for _, v := range typedV {
-			if newV, keep := removeDirectives(v); keep {
+			// List elements with a $patch directive of their own, such as
+			// {"$patch": "replace"} or an item with "$patch: delete", are not
+			// list items.
+			if containsDirectiveMarker(v) {
+				continue
+			}
+			if newV, keep := removeDirectives(v, keepReplace); keep {
 				res = append(res, newV)
 			}
 		}
@@ -1379,7 +1398,7 @@ func mergeMap(original, patch map[string]interface{}, schema LookupPatchMeta, me
 				if mergeOptions.IgnoreUnmatchedNulls {
 					discardNullValuesFromPatch(patchV)
 				}
-				original[k], ok = removeDirectives(patchV)
+				original[k], ok = removeDirectives(patchV, applyingPatch(mergeOptions))
 				if !ok {
 					delete(original, k)
 				}
@@ -1394,7 +1413,7 @@ func mergeMap(original, patch map[string]interface{}, schema LookupPatchMeta, me
 				if mergeOptions.IgnoreUnmatchedNulls {
 					discardNullValuesFromPatch(patchV)
 				}
-				original[k], ok = removeDirectives(patchV)
+				original[k], ok = removeDirectives(patchV, applyingPatch(mergeOptions))
 				if !ok {
 					delete(original, k)
 				}
@@ -1424,7 +1443,7 @@ func mergeMap(original, patch map[string]interface{}, schema LookupPatchMeta, me
 			}
 			original[k], err = mergeSliceHandler(original[k], patchV, subschema, patchStrategy, patchMeta.GetPatchMergeKey(), isDeleteList, mergeOptions)
 		default:
-			original[k], ok = removeDirectives(patchV)
+			original[k], ok = removeDirectives(patchV, applyingPatch(mergeOptions))
 			if !ok {
 				// if patchV itself is a directive, then don't keep it
 				delete(original, k)
