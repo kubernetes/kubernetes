@@ -7660,7 +7660,7 @@ message VolumeProjection {
   // issues; consult the signer implementation's documentation to learn how to
   // use the certificates it issues.
   //
-  // +featureGate=PodCertificateProjection
+  // +featureGate=PodCertificateRequest
   // +optional
   optional PodCertificateProjection podCertificate = 6;
 }
