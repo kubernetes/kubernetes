@@ -128,6 +128,25 @@ func TestSelectionPredicate(t *testing.T) {
 	}
 }
 
+func TestSelectionPredicateMatchesSingleNamespace(t *testing.T) {
+	for _, tc := range []struct {
+		selector      string
+		continueToken string
+		wantNamespace string
+	}{
+		{selector: "metadata.namespace=default", wantNamespace: "default"},
+		{selector: "metadata.namespace=default", continueToken: "token", wantNamespace: "default"},
+		{selector: "metadata.namespace=default,metadata.name=foo", wantNamespace: "default"},
+		{selector: "metadata.name=foo"},
+	} {
+		p := SelectionPredicate{Field: fields.ParseSelectorOrDie(tc.selector), Continue: tc.continueToken}
+		ns, ok := p.MatchesSingleNamespace()
+		if ns != tc.wantNamespace || ok != (tc.wantNamespace != "") {
+			t.Errorf("selector %q, continue %q: got (%q, %t), want namespace %q", tc.selector, tc.continueToken, ns, ok, tc.wantNamespace)
+		}
+	}
+}
+
 // shardSelectorMatchingEverything matches all objects but, unlike
 // sharding.Everything(), is not Empty().
 func shardSelectorMatchingEverything() sharding.Selector {
