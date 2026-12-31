@@ -238,8 +238,7 @@ func (o *SubjectOptions) Run(fn updateSubjects) error {
 		}
 
 		transformed, err := updateSubjectForObject(obj, subjects, fn)
-		if transformed && err == nil {
-			// TODO: switch UpdatePodSpecForObject to work on v1.PodSpec
+		if err == nil && (transformed || o.Local) {
 			return runtime.Encode(scheme.DefaultJSONEncoder(), obj)
 		}
 		return nil, err
@@ -254,8 +253,8 @@ func (o *SubjectOptions) Run(fn updateSubjects) error {
 			continue
 		}
 
-		//no changes
-		if string(patch.Patch) == "{}" || len(patch.Patch) == 0 {
+		// Local output must include unchanged bindings too.
+		if !o.Local && (string(patch.Patch) == "{}" || len(patch.Patch) == 0) {
 			continue
 		}
 
