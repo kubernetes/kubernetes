@@ -3346,3 +3346,22 @@ func TestApplyOverrideDoesNotMatchSameLeafCommand(t *testing.T) {
 		t.Fatalf("unexpected output flag value: got %q, want %q", got, "default")
 	}
 }
+
+func TestApplyOverrideWithCommandArguments(t *testing.T) {
+	root := &cobra.Command{Use: "kubectl"}
+	root.AddCommand(&cobra.Command{Use: "get"})
+	namespace := root.PersistentFlags().String("namespace", "", "")
+	pref := &Preferences{}
+	defaults := &config.Preference{
+		Defaults: []config.CommandDefaults{
+			{Command: "get", Options: []config.CommandOptionDefault{{Name: "namespace", Default: "kube-system"}}},
+			{Command: "get pods", Options: []config.CommandOptionDefault{{Name: "namespace", Default: "test1"}}},
+		},
+	}
+
+	var warnings bytes.Buffer
+	err := pref.applyOverrides(root, defaults, []string{"kubectl", "get", "secrets"}, &warnings)
+	require.NoError(t, err)
+	require.Equal(t, "kube-system", *namespace)
+	require.Contains(t, warnings.String(), `command "get pods" not found`)
+}
