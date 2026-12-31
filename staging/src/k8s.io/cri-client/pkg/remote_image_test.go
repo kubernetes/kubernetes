@@ -24,6 +24,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -294,4 +295,28 @@ func TestListAndRemoveSecurityProfiles(t *testing.T) {
 	fakeRuntime.ImageService.InjectError("ListSecurityProfiles", status.Error(codes.Unimplemented, "unknown method ListSecurityProfiles"))
 	_, err = imgSvc.ListSecurityProfiles(ctx)
 	require.Equal(t, codes.Unimplemented, status.Code(err))
+}
+
+func TestImageServiceBuildClosesConnectionWhenValidationFails(t *testing.T) {
+	endpoint, listener := startServerWithoutCRI(t)
+
+	imgSvc, err := NewRemoteImageServiceBuilder().
+		WithEndpoint(endpoint).
+		WithConnectionTimeout(defaultConnectionTimeout).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, imgSvc)
+	requireAllConnectionsClosed(t, listener)
+}
+
+func TestImageServiceBuildStopsReconnectingWhenNothingListens(t *testing.T) {
+	socket := newSocketPath(t)
+
+	imgSvc, err := NewRemoteImageServiceBuilder().
+		WithEndpoint("unix://" + socket).
+		WithConnectionTimeout(200 * time.Millisecond).
+		Build(context.Background())
+	require.Error(t, err)
+	require.Nil(t, imgSvc)
+	requireNoReconnect(t, socket)
 }
