@@ -459,8 +459,9 @@ func TestProxyHandler(t *testing.T) {
 				t.Errorf("expected %v, got %v", e, a)
 				return
 			}
-			// this varies every test
-			delete(target.headers, "X-Forwarded-Host")
+			if tc.expectedCalled {
+				tc.expectedHeaders["X-Forwarded-Host"] = []string{server.Listener.Addr().String()}
+			}
 			if e, a := tc.expectedHeaders, target.headers; !reflect.DeepEqual(e, a) {
 				t.Errorf("expected != got %v", cmp.Diff(e, a))
 				return

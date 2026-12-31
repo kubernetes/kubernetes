@@ -179,6 +179,11 @@ func (r *proxyHandler) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		transport.SetAuthProxyHeaders(newReq, user.GetName(), userUID, user.GetGroups(), user.GetExtra())
 	}
 
+	// The proxy derives X-Forwarded-Host from the request URL before routing to the service.
+	forwardedURL := *location
+	forwardedURL.Host = req.Host
+	newReq.URL = &forwardedURL
+
 	handler := proxy.NewUpgradeAwareHandler(location, proxyRoundTripper, true, upgrade, &responder{w: w})
 	if r.rejectForwardingRedirects {
 		handler.RejectForwardingRedirects = true
