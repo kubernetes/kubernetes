@@ -248,14 +248,28 @@ func (o *AutoscaleOptions) Run() error {
 			return fmt.Errorf("cannot autoscale a %s: %w", mapping.GroupVersionKind.Kind, err)
 		}
 
+		ns := info.Namespace
+		if ns == "" {
+			ns = o.namespace
+		}
+		preserveNamespace := o.enforceNamespace || ns != o.namespace
+		if !preserveNamespace && info.Object != nil {
+			if objMeta, err := meta.Accessor(info.Object); err == nil && objMeta.GetNamespace() != "" {
+				preserveNamespace = true
+			}
+		}
+
 		// handles the creation of HorizontalPodAutoscaler objects for both autoscaling/v2 and autoscaling/v1 APIs.
 		// If autoscaling/v2 API fails, try to create and handle HorizontalPodAutoscaler using autoscaling/v1 API
-		var hpaV2 runtime.Object
+		var hpaV2 *autoscalingv2.HorizontalPodAutoscaler
 		hpaV2, err = o.createHorizontalPodAutoscalerV2(info.Name, mapping)
 		if err != nil {
 			return fmt.Errorf("failed to create HorizontalPodAutoscaler using autoscaling/v2 API: %w", err)
 		}
-		if err = o.handleHPA(hpaV2); err != nil {
+		if preserveNamespace {
+			hpaV2.Namespace = ns
+		}
+		if err = o.handleHPA(hpaV2, ns); err != nil {
 			klog.V(1).Infof("Encountered an error with the autoscaling/v2 HorizontalPodAutoscaler: %v. "+
 				"Falling back to try the autoscaling/v1 HorizontalPodAutoscaler", err)
 			// check if the HPA can be created using v1 API.
@@ -263,7 +277,10 @@ func (o *AutoscaleOptions) Run() error {
 				return fmt.Errorf("failed to create autoscaling/v2 HPA and the configuration is incompatible with autoscaling/v1: %w", err)
 			}
 			hpaV1 := o.createHorizontalPodAutoscalerV1(info.Name, mapping)
-			if err := o.handleHPA(hpaV1); err != nil {
+			if preserveNamespace {
+				hpaV1.Namespace = ns
+			}
+			if err := o.handleHPA(hpaV1, ns); err != nil {
 				return err
 			}
 		}
@@ -292,7 +309,7 @@ func (o *AutoscaleOptions) canCreateHPAV1() (bool, error) {
 }
 
 // handleHPA handles the creation and management of a single HPA object.
-func (o *AutoscaleOptions) handleHPA(hpa runtime.Object) error {
+func (o *AutoscaleOptions) handleHPA(hpa runtime.Object, namespace string) error {
 	if err := o.Recorder.Record(hpa); err != nil {
 		return fmt.Errorf("error recording current command: %w", err)
 	}
@@ -321,9 +338,9 @@ func (o *AutoscaleOptions) handleHPA(hpa runtime.Object) error {
 	var err error
 	switch typedHPA := hpa.(type) {
 	case *autoscalingv2.HorizontalPodAutoscaler:
-		actualHPA, err = o.HPAClientV2.HorizontalPodAutoscalers(o.namespace).Create(context.TODO(), typedHPA, createOptions)
+		actualHPA, err = o.HPAClientV2.HorizontalPodAutoscalers(namespace).Create(context.TODO(), typedHPA, createOptions)
 	case *autoscalingv1.HorizontalPodAutoscaler:
-		actualHPA, err = o.HPAClientV1.HorizontalPodAutoscalers(o.namespace).Create(context.TODO(), typedHPA, createOptions)
+		actualHPA, err = o.HPAClientV1.HorizontalPodAutoscalers(namespace).Create(context.TODO(), typedHPA, createOptions)
 	default:
 		return fmt.Errorf("unsupported HorizontalPodAutoscaler type %T", hpa)
 	}
