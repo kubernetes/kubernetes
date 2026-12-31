@@ -145,6 +145,22 @@ func TestLoadFromFile(t *testing.T) {
 		}
 	}
 
+	// assumeSeccompDefault is honored in every version
+	for _, version := range []string{"v1alpha1", "v1beta1", "v1"} {
+		input := `{
+			"apiVersion":"pod-security.admission.config.k8s.io/` + version + `",
+			"kind":"PodSecurityConfiguration",
+			"assumeSeccompDefault":true}`
+
+		config, err := LoadFromFile(writeTempFile(t, input))
+		if err != nil {
+			t.Fatalf("%s: unexpected err: %v", version, err)
+		}
+		if !config.AssumeSeccompDefault {
+			t.Fatalf("%s: expected assumeSeccompDefault to be true", version)
+		}
+	}
+
 	// missing file
 	{
 		_, err := LoadFromFile(`bogus-missing-pod-security-policy-config-file`)
