@@ -18,6 +18,7 @@ package metadatainformer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -42,6 +43,7 @@ import (
 	"k8s.io/client-go/metadata"
 	"k8s.io/client-go/metadata/fake"
 	"k8s.io/client-go/rest"
+	clientgotesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/ktesting"
 )
@@ -389,5 +391,38 @@ func TestWatchListClientWithManualListWatch(t *testing.T) {
 	items := informer.GetStore().List()
 	if len(items) != 1 {
 		t.Fatalf("expected 1 item in store, got %d", len(items))
+	}
+}
+
+func TestMetadataInformerObjectDescription(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithTimeout(ctx, wait.ForeverTestTimeout)
+	defer cancel()
+
+	gvr := schema.GroupVersionResource{Group: "apps", Version: "v1", Resource: "deployments"}
+	client := fake.NewSimpleMetadataClient(fake.NewTestScheme())
+	client.PrependReactor("list", "*", func(clientgotesting.Action) (bool, runtime.Object, error) {
+		return true, nil, errors.New("list failed")
+	})
+
+	informer := NewFilteredMetadataInformer(client, gvr, metav1.NamespaceAll, 0, cache.Indexers{}, nil).Informer()
+	got := make(chan string, 1)
+	if err := informer.SetWatchErrorHandlerWithContext(func(_ context.Context, r *cache.Reflector, _ error) {
+		select {
+		case got <- r.TypeDescription():
+		default:
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	go informer.RunWithContext(ctx)
+
+	select {
+	case description := <-got:
+		if description != gvr.String() {
+			t.Errorf("expected type description %q, got %q", gvr.String(), description)
+		}
+	case <-ctx.Done():
+		t.Fatal("the watch error handler was not called")
 	}
 }
