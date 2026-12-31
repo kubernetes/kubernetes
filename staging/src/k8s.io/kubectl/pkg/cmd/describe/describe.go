@@ -41,8 +41,11 @@ var (
 		Show details of a specific resource or group of resources.
 
 		Print a detailed description of the selected resources, including related resources such
-		as events or controllers. You may select a single object by name, all objects of that
-		type, provide a name prefix, or label selector. For example:
+		as events or controllers. For resources being deleted, the output shows the deletion
+		timestamp and any remaining finalizers.
+
+		You may select a single object by name, all objects of that type, provide a name prefix,
+		or label selector. For example:
 
 		    $ kubectl describe TYPE NAME_PREFIX
 

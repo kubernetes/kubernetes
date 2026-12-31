@@ -46,11 +46,14 @@ import (
 	schedulingv1 "k8s.io/api/scheduling/v1"
 	storagev1 "k8s.io/api/storage/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
+	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/intstr"
+	dynamicfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/utils/ptr"
@@ -61,6 +64,102 @@ type describeClient struct {
 	Namespace string
 	Err       error
 	kubernetes.Interface
+}
+
+func TestDescribeTermination(t *testing.T) {
+	deletionTimestamp := metav1.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)
+	futureTimestamp := metav1.Date(2100, time.January, 2, 3, 4, 5, 0, time.UTC)
+	tests := []struct {
+		name       string
+		timestamp  *metav1.Time
+		finalizers []string
+		want       string
+	}{
+		{
+			name:       "active with finalizers",
+			finalizers: []string{"example.com/protect"},
+		},
+		{
+			name:      "deleting without finalizers",
+			timestamp: &futureTimestamp,
+			want:      "Yes (deletion timestamp: 2100-01-02T03:04:05Z)",
+		},
+		{
+			name:       "waiting for finalizers",
+			timestamp:  &deletionTimestamp,
+			finalizers: []string{"example.com/protect", "example.com/cleanup"},
+			want:       "Waiting for finalizers [example.com/cleanup, example.com/protect] (deletion timestamp: 2020-01-02T03:04:05Z)",
+		},
+	}
+	describers := []struct {
+		name string
+		new  func(metav1.ObjectMeta) ResourceDescriber
+	}{
+		{
+			name: "Service",
+			new: func(metadata metav1.ObjectMeta) ResourceDescriber {
+				return &ServiceDescriber{fake.NewClientset(&corev1.Service{ObjectMeta: metadata})}
+			},
+		},
+		{
+			name: "custom resource",
+			new: func(metadata metav1.ObjectMeta) ResourceDescriber {
+				gv := schema.GroupVersion{Group: "example.com", Version: "v1"}
+				gvk := gv.WithKind("Widget")
+				widget := &unstructured.Unstructured{}
+				widget.SetGroupVersionKind(gvk)
+				widget.SetName(metadata.Name)
+				widget.SetNamespace(metadata.Namespace)
+				widget.SetDeletionTimestamp(metadata.DeletionTimestamp)
+				widget.SetFinalizers(metadata.Finalizers)
+
+				return &genericDescriber{
+					mapping: &meta.RESTMapping{Resource: gv.WithResource("widgets"), GroupVersionKind: gvk},
+					dynamic: dynamicfake.NewSimpleDynamicClient(runtime.NewScheme(), widget),
+				}
+			},
+		},
+	}
+	for _, describer := range describers {
+		t.Run(describer.name, func(t *testing.T) {
+			for _, tc := range tests {
+				t.Run(tc.name, func(t *testing.T) {
+					metadata := metav1.ObjectMeta{
+						Name:              "test",
+						Namespace:         "default",
+						DeletionTimestamp: tc.timestamp,
+						Finalizers:        tc.finalizers,
+					}
+					out, err := describer.new(metadata).Describe(metadata.Namespace, metadata.Name, DescriberSettings{})
+					if err != nil {
+						t.Fatal(err)
+					}
+					_, summary, found := strings.Cut(out, "\nTerminating:")
+					line, _, _ := strings.Cut(summary, "\n")
+					assert.Equal(t, tc.want != "", found, "describe output:\n%s", out)
+					assert.Equal(t, tc.want, strings.TrimSpace(line))
+				})
+			}
+		})
+	}
+}
+
+func TestDescribeNamespaceTermination(t *testing.T) {
+	deletionTimestamp := metav1.Date(2020, time.January, 2, 3, 4, 5, 0, time.UTC)
+	namespace := &corev1.Namespace{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:              "test",
+			DeletionTimestamp: &deletionTimestamp,
+			Finalizers:        []string{"example.com/cleanup"},
+		},
+		Spec: corev1.NamespaceSpec{Finalizers: []corev1.FinalizerName{corev1.FinalizerKubernetes}},
+	}
+	describer := &NamespaceDescriber{fake.NewClientset(namespace)}
+	out, err := describer.Describe("", namespace.Name, DescriberSettings{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	assert.Contains(t, out, "Waiting for finalizers [example.com/cleanup, kubernetes] (deletion timestamp: 2020-01-02T03:04:05Z)")
 }
 
 func TestDescribePod(t *testing.T) {
@@ -74,6 +173,7 @@ func TestDescribePod(t *testing.T) {
 			Namespace:                  "foo",
 			DeletionTimestamp:          &deletionTimestamp,
 			DeletionGracePeriodSeconds: &gracePeriod,
+			Finalizers:                 []string{"example.com/cleanup"},
 		},
 		Spec: corev1.PodSpec{
 			ReadinessGates: []corev1.PodReadinessGate{
@@ -129,6 +229,7 @@ func TestDescribePod(t *testing.T) {
 		if err != nil {
 			t.Errorf("case %d: unexpected error: %v", i, err)
 		}
+		assert.Contains(t, out, "Waiting for finalizers [example.com/cleanup]")
 		for _, wantStr := range test.wantOutput {
 			if !strings.Contains(out, wantStr) {
 				t.Errorf("case %d didn't contain want(%s): unexpected out:\n%s", i, wantStr, out)
