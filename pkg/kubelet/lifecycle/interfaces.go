@@ -27,6 +27,8 @@ import (
 // allocated -> desired change precomputed once by the allocation manager.
 // The member fields of this struct should never be mutated.
 type PodAdmitAttributes struct {
+	// SkipNodeAffinity preserves IgnoredDuringExecution for previously admitted pods.
+	SkipNodeAffinity bool
 	// the pod to evaluate for admission
 	Pod *v1.Pod
 	// all pods bound to the kubelet excluding the pod being evaluated
