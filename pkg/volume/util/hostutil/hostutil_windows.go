@@ -114,6 +114,11 @@ func (hu *HostUtil) PathExists(pathname string) (bool, error) {
 	return utilpath.Exists(utilpath.CheckFollowSymlink, pathname)
 }
 
+// PathExistsNoFollow checks whether the path exists without following the final symlink.
+func (hu *HostUtil) PathExistsNoFollow(pathname string) (bool, error) {
+	return utilpath.Exists(utilpath.CheckSymlinkOnly, pathname)
+}
+
 // EvalHostSymlinks returns the path name after evaluating symlinks
 func (hu *HostUtil) EvalHostSymlinks(pathname string) (string, error) {
 	return filepath.EvalSymlinks(pathname)
