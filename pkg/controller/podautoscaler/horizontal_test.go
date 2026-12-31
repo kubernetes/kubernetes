@@ -5071,6 +5071,25 @@ func TestCalculateScaleUpLimitWithScalingRules(t *testing.T) {
 		expectedReplicas int32
 	}{
 		{
+			name:            "percent policy allows one replica from zero",
+			currentReplicas: 0,
+			selectPolicy:    autoscalingv2.MaxChangePolicySelect,
+			policies: []autoscalingv2.HPAScalingPolicy{
+				{Type: autoscalingv2.PercentScalingPolicy, Value: 100, PeriodSeconds: 60},
+			},
+			expectedReplicas: 1,
+		},
+		{
+			name:            "min policy: percent policy does not block scaling from zero",
+			currentReplicas: 0,
+			selectPolicy:    autoscalingv2.MinChangePolicySelect,
+			policies: []autoscalingv2.HPAScalingPolicy{
+				{Type: autoscalingv2.PodsScalingPolicy, Value: 4, PeriodSeconds: 60},
+				{Type: autoscalingv2.PercentScalingPolicy, Value: 100, PeriodSeconds: 60},
+			},
+			expectedReplicas: 1,
+		},
+		{
 			name:            "min policy selects the smaller change",
 			currentReplicas: 1,
 			selectPolicy:    autoscalingv2.MinChangePolicySelect,
@@ -5297,6 +5316,43 @@ func TestScalingWithRules(t *testing.T) {
 	}
 
 	tests := []TestCase{
+		{
+			name:            "percent policy scales up from zero to one replica",
+			specMinReplicas: 0,
+			specMaxReplicas: 10,
+			scaleUpRules: &autoscalingv2.HPAScalingRules{
+				Policies: []autoscalingv2.HPAScalingPolicy{{Type: autoscalingv2.PercentScalingPolicy, Value: 100, PeriodSeconds: 60}},
+			},
+			currentReplicas:              0,
+			prenormalizedDesiredReplicas: 7,
+			expectedReplicas:             1,
+			expectedCondition:            "ScaleUpLimit",
+		},
+		{
+			name:            "percent policy holds one replica for the rest of the period after scaling up from zero",
+			scaleUpEvents:   generateEventsUniformDistribution([]int{1}, 60),
+			specMinReplicas: 0,
+			specMaxReplicas: 10,
+			scaleUpRules: &autoscalingv2.HPAScalingRules{
+				Policies: []autoscalingv2.HPAScalingPolicy{{Type: autoscalingv2.PercentScalingPolicy, Value: 100, PeriodSeconds: 60}},
+			},
+			currentReplicas:              1,
+			prenormalizedDesiredReplicas: 7,
+			expectedReplicas:             1,
+			expectedCondition:            "ScaleUpLimit",
+		},
+		{
+			name:            "percent policy grows from one replica once the period has passed",
+			specMinReplicas: 0,
+			specMaxReplicas: 10,
+			scaleUpRules: &autoscalingv2.HPAScalingRules{
+				Policies: []autoscalingv2.HPAScalingPolicy{{Type: autoscalingv2.PercentScalingPolicy, Value: 100, PeriodSeconds: 60}},
+			},
+			currentReplicas:              1,
+			prenormalizedDesiredReplicas: 7,
+			expectedReplicas:             2,
+			expectedCondition:            "ScaleUpLimit",
+		},
 		{
 			currentReplicas:              5,
 			prenormalizedDesiredReplicas: 7,
