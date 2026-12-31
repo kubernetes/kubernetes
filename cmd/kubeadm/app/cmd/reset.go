@@ -81,6 +81,7 @@ type resetData struct {
 	resetCfg              *kubeadmapi.ResetConfiguration
 	dryRun                bool
 	cleanupTmpDir         bool
+	etcdDataDir           string
 }
 
 // newResetOptions returns a struct ready for being used for creating cmd join flags.
@@ -242,6 +243,7 @@ func newCmdReset(in io.Reader, out io.Writer, resetOptions *resetOptions) *cobra
 	resetRunner.AppendPhase(phases.NewPreflightPhase())
 	resetRunner.AppendPhase(phases.NewRemoveETCDMemberPhase())
 	resetRunner.AppendPhase(phases.NewCleanupNodePhase())
+	resetRunner.AppendPhase(phases.NewRemoveETCDMemberDirPhase())
 
 	// sets the data builder function, that will be used by the runner
 	// both when running the entire workflow or single phases
@@ -312,6 +314,17 @@ func (r *resetData) InputReader() io.Reader {
 // IgnorePreflightErrors returns the list of preflight errors to ignore.
 func (r *resetData) IgnorePreflightErrors() sets.Set[string] {
 	return r.ignorePreflightErrors
+}
+
+// EtcdDataDir returns the local etcd member data directory that the remove-etcd-member
+// phase recorded, or an empty string if it did not run or found no local etcd.
+func (r *resetData) EtcdDataDir() string {
+	return r.etcdDataDir
+}
+
+// SetEtcdDataDir records the local etcd member data directory for the phases that run later.
+func (r *resetData) SetEtcdDataDir(dir string) {
+	r.etcdDataDir = dir
 }
 
 // CRISocketPath returns the criSocketPath.

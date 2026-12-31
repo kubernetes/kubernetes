@@ -25,6 +25,7 @@ import (
 	"github.com/lithammer/dedent"
 
 	kubeadmapi "k8s.io/kubernetes/cmd/kubeadm/app/apis/kubeadm"
+	etcdphase "k8s.io/kubernetes/cmd/kubeadm/app/phases/etcd"
 )
 
 var (
@@ -95,14 +96,14 @@ func TestGetEtcdDataDir(t *testing.T) {
 			var err error
 			if test.validConfig {
 				cfg := &kubeadmapi.InitConfiguration{}
-				dataDir, err = getEtcdDataDir(manifestPath, cfg)
+				dataDir, err = etcdphase.GetEtcdDataDir(manifestPath, cfg)
 			} else {
-				dataDir, err = getEtcdDataDir(manifestPath, nil)
+				dataDir, err = etcdphase.GetEtcdDataDir(manifestPath, nil)
 			}
 
 			if (err != nil) != test.expectErr {
 				t.Fatalf(dedent.Dedent(
-					"getEtcdDataDir failed\n%s\nexpected error: %t\n\tgot: %t\nerror: %v"),
+					"GetEtcdDataDir failed\n%s\nexpected error: %t\n\tgot: %t\nerror: %v"),
 					name,
 					test.expectErr,
 					(err != nil),
@@ -111,7 +112,7 @@ func TestGetEtcdDataDir(t *testing.T) {
 			}
 
 			if dataDir != test.dataDir {
-				t.Fatalf(dedent.Dedent("getEtcdDataDir failed\n%s\n\texpected: %s\ngot: %s"), name, test.dataDir, dataDir)
+				t.Fatalf(dedent.Dedent("GetEtcdDataDir failed\n%s\n\texpected: %s\ngot: %s"), name, test.dataDir, dataDir)
 			}
 		})
 	}
