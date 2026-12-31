@@ -28,13 +28,16 @@ import (
 	"testing"
 	"time"
 
-	certificatesv1beta1 "k8s.io/api/certificates/v1beta1"
 	v1 "k8s.io/api/core/v1"
+	apiextensionsv1 "k8s.io/apiextensions-api/pkg/apis/apiextensions/v1"
+	apiextensionsclientset "k8s.io/apiextensions-api/pkg/client/clientset/clientset"
+	"k8s.io/apiextensions-apiserver/test/integration/fixtures"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apiserver/pkg/endpoints/metrics"
 	"k8s.io/apiserver/pkg/features"
 	"k8s.io/apiserver/pkg/storage/cacher/consistency"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
+	"k8s.io/client-go/dynamic"
 	clientset "k8s.io/client-go/kubernetes"
 	restclient "k8s.io/client-go/rest"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -112,12 +115,7 @@ func TestAPIServerStorageMetrics(t *testing.T) {
 }
 
 func TestAPIServerMetrics(t *testing.T) {
-	// KUBE_APISERVER_SERVE_REMOVED_APIS_FOR_ONE_RELEASE allows for APIs pending removal to not block tests
-	t.Setenv("KUBE_APISERVER_SERVE_REMOVED_APIS_FOR_ONE_RELEASE", "true")
-
-	flags := framework.DefaultTestServerFlags()
-	flags = append(flags, fmt.Sprintf("--runtime-config=%s=true", certificatesv1beta1.SchemeGroupVersion))
-	s := kubeapiservertesting.StartTestServerOrDie(t, nil, flags, framework.SharedEtcd())
+	s := kubeapiservertesting.StartTestServerOrDie(t, nil, framework.DefaultTestServerFlags(), framework.SharedEtcd())
 	defer s.TearDownFn()
 
 	// Make a request to the apiserver to ensure there's at least one data point
@@ -127,9 +125,16 @@ func TestAPIServerMetrics(t *testing.T) {
 		t.Fatalf("unexpected error getting pods: %v", err)
 	}
 
-	// Make a request to a deprecated API to ensure there's at least one data point
-	if _, err := client.CertificatesV1beta1().ClusterTrustBundles().List(context.TODO(), metav1.ListOptions{}); err != nil {
-		t.Fatalf("unexpected error: %v", err)
+	// Use a deprecated CRD version so the test does not depend on which built-in APIs are still served.
+	crd := fixtures.NewRandomNameV1CustomResourceDefinition(apiextensionsv1.ClusterScoped)
+	crd.Spec.Versions[0].Deprecated = true
+	apiExtensionsClient := apiextensionsclientset.NewForConfigOrDie(s.ClientConfig)
+	if _, err := fixtures.CreateNewV1CustomResourceDefinitionWatchUnsafe(crd, apiExtensionsClient); err != nil {
+		t.Fatal(err)
+	}
+	gvr := fixtures.GetGroupVersionResourcesOfCustomResource(crd)[0]
+	if _, err := dynamic.NewForConfigOrDie(s.ClientConfig).Resource(gvr).List(t.Context(), metav1.ListOptions{}); err != nil {
+		t.Fatalf("listing deprecated resource %s: %v", gvr, err)
 	}
 
 	metrics, err := scrapeMetrics(s)
@@ -137,11 +142,18 @@ func TestAPIServerMetrics(t *testing.T) {
 		t.Fatal(err)
 	}
 	checkForExpectedMetrics(t, metrics, []string{
-		"apiserver_requested_deprecated_apis",
 		"apiserver_request_total",
 		"apiserver_request_duration_seconds_sum",
 		"etcd_request_duration_seconds_sum",
 	})
+	if !slices.ContainsFunc(metrics["apiserver_requested_deprecated_apis"], func(sample *testutil.Sample) bool {
+		return sample.Metric["group"] == testutil.LabelValue(gvr.Group) &&
+			sample.Metric["version"] == testutil.LabelValue(gvr.Version) &&
+			sample.Metric["resource"] == testutil.LabelValue(gvr.Resource) &&
+			sample.Value == 1
+	}) {
+		t.Errorf("apiserver_requested_deprecated_apis did not record a request for %s", gvr)
+	}
 }
 
 func TestAPIServerMetricsLabels(t *testing.T) {
