@@ -7567,6 +7567,46 @@ func TestPodGroupPostFilter(t *testing.T) {
 		})
 	}
 }
+func TestPodGroupPostFilterWithoutPodGroupState(t *testing.T) {
+	tCtx := ktesting.Init(t)
+
+	featuregatetesting.SetFeatureGatesDuringTest(tCtx, utilfeature.DefaultFeatureGate, featuregatetesting.FeatureOverrides{
+		features.GenericWorkload: true,
+	})
+
+	feats := feature.Features{
+		EnableDRAAdminAccess:                  true,
+		EnableDRADeviceBindingConditions:      true,
+		EnableDRAResourceClaimDeviceStatus:    true,
+		EnableDRASchedulerFilterTimeout:       true,
+		EnableDRAWorkloadResourceClaims:       false,
+		EnableDRAExtendedResource:             false,
+		EnableTopologyAwareWorkloadScheduling: false,
+	}
+
+	// A claim-free pod in the group: no pod ever creates podGroupState in
+	// the cycle state, so PodGroupPostFilter must not fail with ErrNotFound.
+	pod := st.MakePod().Name(podName).Namespace(namespace).
+		UID(podUID).
+		PodGroupName(podGroupName).
+		Obj()
+	podGroup := st.MakePodGroup().Name(podGroupName).Namespace(namespace).
+		UID(types.UID(podGroupUID)).
+		Obj()
+
+	testCtx := setup(tCtx, nil, []*v1.Node{workerNode}, nil, nil, []*schedulingapi.PodGroup{podGroup}, []apiruntime.Object{pod}, feats, false, nil)
+
+	podGroupCycleState := framework.NewCycleState()
+	pgInfo := tf.NewLeafPodGroupInfo(podGroup, pod)
+
+	mockSchedulingFunc := func(ctx context.Context, _ fwk.PodGroupCycleState) (*fwk.PodGroupAssignments, *fwk.Status) {
+		return nil, fwk.NewStatus(fwk.Unschedulable)
+	}
+
+	_, gotStatus := testCtx.p.PodGroupPostFilter(tCtx, podGroupCycleState, pgInfo, mockSchedulingFunc)
+	assert.Equal(tCtx, fwk.NewStatus(fwk.Unschedulable, "deallocation and deletion of ResourceClaims completed"), gotStatus)
+}
+
 func TestPreQueueingHint(t *testing.T) {
 	tests := map[string]struct {
 		oldObj, newObj interface{}
