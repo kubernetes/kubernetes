@@ -4069,6 +4069,13 @@ func percentOf(value, total int64) int64 {
 	return int64(float64(value) / float64(total) * 100)
 }
 
+func formatPodLimit(limit resource.Quantity, percent int64) string {
+	if limit.IsZero() {
+		return "-"
+	}
+	return fmt.Sprintf("%s (%d%%)", limit.String(), percent)
+}
+
 func describeNodeResource(nodeNonTerminatedPodsList *corev1.PodList, node *corev1.Node, w PrefixWriter) {
 	w.Write(LEVEL_0, "Non-terminated Pods:\t(%d in total)\n", len(nodeNonTerminatedPodsList.Items))
 	w.Write(LEVEL_1, "Namespace\tName\t\tCPU Requests\tCPU Limits\tMemory Requests\tMemory Limits\tAge\n")
@@ -4086,9 +4093,9 @@ func describeNodeResource(nodeNonTerminatedPodsList *corev1.PodList, node *corev
 		fractionCpuLimit := percentOf(cpuLimit.MilliValue(), allocatable.Cpu().MilliValue())
 		fractionMemoryReq := percentOf(memoryReq.Value(), allocatable.Memory().Value())
 		fractionMemoryLimit := percentOf(memoryLimit.Value(), allocatable.Memory().Value())
-		w.Write(LEVEL_1, "%s\t%s\t\t%s (%d%%)\t%s (%d%%)\t%s (%d%%)\t%s (%d%%)\t%s\n", pod.Namespace, pod.Name,
-			cpuReq.String(), fractionCpuReq, cpuLimit.String(), fractionCpuLimit,
-			memoryReq.String(), fractionMemoryReq, memoryLimit.String(), fractionMemoryLimit, translateTimestampSince(pod.CreationTimestamp))
+		w.Write(LEVEL_1, "%s\t%s\t\t%s (%d%%)\t%s\t%s (%d%%)\t%s\t%s\n", pod.Namespace, pod.Name,
+			cpuReq.String(), fractionCpuReq, formatPodLimit(cpuLimit, fractionCpuLimit),
+			memoryReq.String(), fractionMemoryReq, formatPodLimit(memoryLimit, fractionMemoryLimit), translateTimestampSince(pod.CreationTimestamp))
 	}
 
 	w.Write(LEVEL_0, "Allocated resources:\n  (Total limits may be over 100 percent, i.e., overcommitted.)\n")
