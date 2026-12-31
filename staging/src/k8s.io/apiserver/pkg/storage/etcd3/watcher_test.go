@@ -37,6 +37,9 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
+	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/sharding"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -53,6 +56,26 @@ import (
 	"k8s.io/component-base/metrics/testutil"
 	"k8s.io/utils/ptr"
 )
+
+func TestWatchDecodeErrorMetric(t *testing.T) {
+	metrics.Register()
+	legacyregistry.Reset()
+	t.Cleanup(legacyregistry.Reset)
+	TestOnlySetFatalOnDecodeError(t, false)
+
+	codec := runtime.NewCodec(nil, serializer.NewCodecFactory(runtime.NewScheme()).UniversalDeserializer())
+	resource := schema.GroupResource{Group: "test.k8s.io", Resource: "widgets"}
+	if _, err := decodeObj(codec, storage.APIObjectVersioner{}, []byte("invalid"), 1, resource); err == nil {
+		t.Fatal("expected a decode error")
+	}
+	expected := `# HELP apiserver_watch_decode_errors_total [ALPHA] Number of watch event decode errors split by object type
+# TYPE apiserver_watch_decode_errors_total counter
+apiserver_watch_decode_errors_total{group="test.k8s.io",resource="widgets"} 1
+`
+	if err := testutil.GatherAndCompare(legacyregistry.DefaultGatherer, strings.NewReader(expected), "apiserver_watch_decode_errors_total"); err != nil {
+		t.Fatal(err)
+	}
+}
 
 func TestWatch(t *testing.T) {
 	t.Run("Watch", func(t *testing.T) {
