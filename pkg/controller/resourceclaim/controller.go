@@ -542,6 +542,11 @@ func (ec *Controller) podNeedsWork(pod *v1.Pod) (bool, string) {
 					continue
 				}
 				if bindTo.APIGroup == schedulingapi.GroupName && bindTo.Resource == "podgroups" {
+					// The PodGroup sync replaces the claim. The pod then has to be
+					// synced because its status still has the name of the old claim.
+					if ec.features.WorkloadResourceClaims && podGroupClaimReplaced(podGroup, podClaim.Name, *claimName) {
+						return true, "must record the new ResourceClaim of the PodGroup"
+					}
 					doNothingReasons = append(doNothingReasons, fmt.Sprintf("ResourceClaim needs to be created for the PodGroup claim %s", podClaim.Name))
 					continue
 				}
@@ -721,6 +726,14 @@ func (ec *Controller) podGroupNeedsWork(podGroup *schedulingapi.PodGroup) (bool,
 	}
 
 	return false, "nothing to do for any claim: " + strings.Join(doNothingReasons, ", ")
+}
+
+// podGroupClaimReplaced returns whether the PodGroup status has a ResourceClaim
+// other than claimName for the given PodGroup claim.
+func podGroupClaimReplaced(podGroup *schedulingapi.PodGroup, podGroupClaimName, claimName string) bool {
+	return slices.ContainsFunc(podGroup.Status.ResourceClaimStatuses, func(status schedulingapi.PodGroupResourceClaimStatus) bool {
+		return status.Name == podGroupClaimName && status.ResourceClaimName != nil && *status.ResourceClaimName != claimName
+	})
 }
 
 func (ec *Controller) enqueueResourceClaim(logger klog.Logger, oldObj, newObj any) {
@@ -1242,10 +1255,19 @@ func (ec *Controller) syncPodGroup(ctx context.Context, namespace, name string) 
 
 	if newPodGroupClaims != nil {
 		// Patch the PodGroup status with the new information about
-		// generated ResourceClaims.
-		statuses := make([]*schedulingapply.PodGroupResourceClaimStatusApplyConfiguration, 0, len(newPodGroupClaims))
-		for podGroupClaimName, resourceClaimName := range newPodGroupClaims {
-			statuses = append(statuses, schedulingapply.PodGroupResourceClaimStatus().WithName(podGroupClaimName).WithResourceClaimName(resourceClaimName))
+		// generated ResourceClaims. The existing entries must be included,
+		// otherwise server-side apply removes them.
+		mergedStatuses := make(map[string]string)
+		for _, status := range podGroup.Status.ResourceClaimStatuses {
+			if status.ResourceClaimName != nil {
+				mergedStatuses[status.Name] = *status.ResourceClaimName
+			}
+		}
+		maps.Copy(mergedStatuses, newPodGroupClaims)
+
+		statuses := make([]*schedulingapply.PodGroupResourceClaimStatusApplyConfiguration, 0, len(mergedStatuses))
+		for _, name := range slices.Sorted(maps.Keys(mergedStatuses)) {
+			statuses = append(statuses, schedulingapply.PodGroupResourceClaimStatus().WithName(name).WithResourceClaimName(mergedStatuses[name]))
 		}
 		podGroupApply := schedulingapply.PodGroup(name, namespace).WithStatus(schedulingapply.PodGroupStatus().WithResourceClaimStatuses(statuses...))
 		if _, err := ec.kubeClient.SchedulingV1beta1().PodGroups(namespace).ApplyStatus(ctx, podGroupApply, metav1.ApplyOptions{FieldManager: fieldManager, Force: true}); err != nil {
