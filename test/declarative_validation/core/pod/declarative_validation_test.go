@@ -77,6 +77,12 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "tolerations").Index(0).Child("key"), nil, "").WithOrigin("format=k8s-label-key").MarkBeta(),
 				},
 			},
+			"dnsConfig at nameserver and search limits": {
+				input: podtest.MakePod("foo", podtest.SetDNSConfig(&api.PodDNSConfig{
+					Nameservers: []string{"10.0.0.1", "10.0.0.2", "10.0.0.3"},
+					Searches:    DNSSearches(32),
+				})),
+			},
 			"activeDeadlineSeconds valid": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")

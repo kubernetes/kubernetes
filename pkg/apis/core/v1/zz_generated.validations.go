@@ -1265,6 +1265,80 @@ func Validate_Pod(
 	return errs
 }
 
+// Validate_PodDNSConfig validates an instance of PodDNSConfig according
+// to declarative validation rules in the API schema.
+func Validate_PodDNSConfig(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.PodDNSConfig) (errs field.ErrorList) {
+
+	{ // field corev1.PodDNSConfig.Nameservers
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if e := validate.MaxItems(ctx, op, fldPath, obj, oldObj, 3).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodDNSConfig) []string {
+				return oldObj.Nameservers
+			})
+		errs = append(errs, fn(fldPath.Child("nameservers"), obj.Nameservers, oldVal, oldObj != nil)...)
+	}
+
+	{ // field corev1.PodDNSConfig.Searches
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj []string,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalSlice(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if e := validate.MaxItems(ctx, op, fldPath, obj, oldObj, 32).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodDNSConfig) []string {
+				return oldObj.Searches
+			})
+		errs = append(errs, fn(fldPath.Child("searches"), obj.Searches, oldVal, oldObj != nil)...)
+	}
+
+	// field corev1.PodDNSConfig.Options has no validation
+	return errs
+}
+
 var symbolsForPodNetwork = sets.New(corev1.PodNetworkDefault, corev1.PodNetworkIsolated)
 
 // Validate_PodNetwork validates an instance of PodNetwork according
@@ -1572,7 +1646,37 @@ func Validate_PodSpec(
 	// field corev1.PodSpec.HostAliases has no validation
 	// field corev1.PodSpec.PriorityClassName has no validation
 	// field corev1.PodSpec.Priority has no validation
-	// field corev1.PodSpec.DNSConfig has no validation
+
+	{ // field corev1.PodSpec.DNSConfig
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.PodDNSConfig,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if validate.SemanticDeepEqual(obj, oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_PodDNSConfig(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *corev1.PodDNSConfig {
+				return oldObj.DNSConfig
+			})
+		errs = append(errs, fn(fldPath.Child("dnsConfig"), obj.DNSConfig, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.ReadinessGates has no validation
 	// field corev1.PodSpec.RuntimeClassName has no validation
 	// field corev1.PodSpec.EnableServiceLinks has no validation
