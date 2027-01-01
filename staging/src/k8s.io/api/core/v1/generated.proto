@@ -4280,6 +4280,8 @@ message PodDNSConfig {
   // Duplicated nameservers will be removed.
   // +optional
   // +listType=atomic
+  // +k8s:alpha(since: "1.39")=+k8s:optional
+  // +k8s:alpha(since: "1.39")=+k8s:maxItems=3
   repeated string nameservers = 1;
 
   // searches is a list of DNS search domains for host-name lookup.
@@ -4287,6 +4289,8 @@ message PodDNSConfig {
   // Duplicated search paths will be removed.
   // +optional
   // +listType=atomic
+  // +k8s:alpha(since: "1.39")=+k8s:optional
+  // +k8s:alpha(since: "1.39")=+k8s:maxItems=32
   repeated string searches = 2;
 
   // options is a list of DNS resolver options.
@@ -4935,6 +4939,7 @@ message PodSpec {
   // Parameters specified here will be merged to the generated DNS
   // configuration based on DNSPolicy.
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
   optional PodDNSConfig dnsConfig = 26;
 
   // readinessGates if specified, all readiness gates will be evaluated for pod readiness.

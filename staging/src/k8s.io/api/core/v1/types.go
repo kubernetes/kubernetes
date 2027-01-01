@@ -4724,6 +4724,7 @@ type PodSpec struct {
 	// Parameters specified here will be merged to the generated DNS
 	// configuration based on DNSPolicy.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	DNSConfig *PodDNSConfig `json:"dnsConfig,omitempty" protobuf:"bytes,26,opt,name=dnsConfig"`
 	// readinessGates if specified, all readiness gates will be evaluated for pod readiness.
 	// A pod is ready when all its containers are ready AND
@@ -5598,12 +5599,16 @@ type PodDNSConfig struct {
 	// Duplicated nameservers will be removed.
 	// +optional
 	// +listType=atomic
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:maxItems=3
 	Nameservers []string `json:"nameservers,omitempty" protobuf:"bytes,1,rep,name=nameservers"`
 	// searches is a list of DNS search domains for host-name lookup.
 	// This will be appended to the base search paths generated from DNSPolicy.
 	// Duplicated search paths will be removed.
 	// +optional
 	// +listType=atomic
+	// +k8s:alpha(since: "1.39")=+k8s:optional
+	// +k8s:alpha(since: "1.39")=+k8s:maxItems=32
 	Searches []string `json:"searches,omitempty" protobuf:"bytes,2,rep,name=searches"`
 	// options is a list of DNS resolver options.
 	// This will be merged with the base options generated from DNSPolicy.

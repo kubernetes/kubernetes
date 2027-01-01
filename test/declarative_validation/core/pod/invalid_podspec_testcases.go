@@ -17,6 +17,8 @@ limitations under the License.
 package pod
 
 import (
+	"fmt"
+
 	"k8s.io/apimachinery/pkg/util/validation/field"
 	podtest "k8s.io/kubernetes/pkg/api/pod/testing"
 	"k8s.io/kubernetes/pkg/apis/core"
@@ -59,6 +61,22 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID: "dnsConfig_nameservers_maxItems",
+			Tweaks: []podtest.Tweak{podtest.SetDNSConfig(&core.PodDNSConfig{
+				Nameservers: []string{"10.0.0.1", "10.0.0.2", "10.0.0.3", "10.0.0.4"},
+			})},
+			ExpectedErrs: field.ErrorList{
+				field.TooMany(fldPath.Child("dnsConfig", "nameservers"), 4, 3).WithOrigin("maxItems").MarkAlpha(),
+			},
+		},
+		{
+			ID:     "dnsConfig_searches_maxItems",
+			Tweaks: []podtest.Tweak{podtest.SetDNSConfig(&core.PodDNSConfig{Searches: DNSSearches(33)})},
+			ExpectedErrs: field.ErrorList{
+				field.TooMany(fldPath.Child("dnsConfig", "searches"), 33, 32).WithOrigin("maxItems").MarkAlpha(),
+			},
+		},
+		{
 			ID:     "podNetwork_unsupported_value",
 			Tweaks: []podtest.Tweak{podtest.SetPodNetwork(core.PodNetwork("Bridge"))},
 			ExpectedErrs: field.ErrorList{
@@ -68,4 +86,13 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
+}
+
+// DNSSearches returns n distinct, well-formed search domains.
+func DNSSearches(n int) []string {
+	searches := make([]string, n)
+	for i := range searches {
+		searches[i] = fmt.Sprintf("s%d.example.com", i)
+	}
+	return searches
 }

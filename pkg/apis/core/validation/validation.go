@@ -4423,14 +4423,14 @@ func validatePodDNSConfig(dnsConfig *core.PodDNSConfig, dnsPolicy *core.DNSPolic
 	if dnsConfig != nil {
 		// Validate nameservers.
 		if len(dnsConfig.Nameservers) > MaxDNSNameservers {
-			allErrs = append(allErrs, field.Invalid(fldPath.Child("nameservers"), dnsConfig.Nameservers, fmt.Sprintf("must not have more than %v nameservers", MaxDNSNameservers)))
+			allErrs = append(allErrs, field.TooMany(fldPath.Child("nameservers"), len(dnsConfig.Nameservers), MaxDNSNameservers).WithOrigin("maxItems").MarkCoveredByDeclarative())
 		}
 		for i, ns := range dnsConfig.Nameservers {
 			allErrs = append(allErrs, IsValidIPForLegacyField(fldPath.Child("nameservers").Index(i), ns, nil)...)
 		}
 		// Validate searches.
 		if len(dnsConfig.Searches) > MaxDNSSearchPaths {
-			allErrs = append(allErrs, field.Invalid(fldPath.Child("searches"), dnsConfig.Searches, fmt.Sprintf("must not have more than %v search paths", MaxDNSSearchPaths)))
+			allErrs = append(allErrs, field.TooMany(fldPath.Child("searches"), len(dnsConfig.Searches), MaxDNSSearchPaths).WithOrigin("maxItems").MarkCoveredByDeclarative())
 		}
 		// Include the space between search paths.
 		if len(strings.Join(dnsConfig.Searches, " ")) > MaxDNSSearchListChars {

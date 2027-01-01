@@ -94,6 +94,12 @@ func init() {
 			"template.spec.containers[*].securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"template.spec.dnsConfig.nameservers": {
+				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
+			},
+			"template.spec.dnsConfig.searches": {
+				{ErrorType: "FieldValueTooMany", Origin: "maxItems"},
+			},
 			"template.spec.ephemeralContainers[*].securityContext.seccompProfile.oci": {
 				{ErrorType: "FieldValueInvalid", Origin: "union"},
 			},
