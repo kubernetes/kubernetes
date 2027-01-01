@@ -153,6 +153,10 @@ func (o *RolloutStatusOptions) Validate() error {
 		return fmt.Errorf("revision must be a positive integer: %v", o.Revision)
 	}
 
+	if o.Timeout < 0 {
+		return fmt.Errorf("timeout must be non-negative: %v", o.Timeout)
+	}
+
 	return nil
 }
 

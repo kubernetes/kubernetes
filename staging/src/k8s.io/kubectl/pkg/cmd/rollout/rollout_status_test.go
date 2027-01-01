@@ -28,6 +28,7 @@ import (
 	"k8s.io/kubectl/pkg/scheme"
 	"net/http"
 	"testing"
+	"time"
 
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
@@ -282,5 +283,57 @@ func TestRolloutStatusEmptyList(t *testing.T) {
 	expectedMsg := "No resources found in test namespace.\n"
 	if err.String() != expectedMsg {
 		t.Errorf("expected output: %s, but got: %s", expectedMsg, err.String())
+	}
+}
+
+func TestRolloutStatusValidate(t *testing.T) {
+	testCases := map[string]struct {
+		resources []string
+		revision  int64
+		timeout   time.Duration
+		wantErr   string
+	}{
+		"missing resources returns error": {
+			wantErr: "required resource not specified",
+		},
+		"negative revision returns error": {
+			resources: []string{"deployment/nginx"},
+			revision:  -1,
+			wantErr:   "revision must be a positive integer: -1",
+		},
+		"negative timeout returns error": {
+			resources: []string{"deployment/nginx"},
+			timeout:   -5 * time.Second,
+			wantErr:   "timeout must be non-negative: -5s",
+		},
+		"zero timeout is valid": {
+			resources: []string{"deployment/nginx"},
+			timeout:   0,
+		},
+		"positive timeout is valid": {
+			resources: []string{"deployment/nginx"},
+			timeout:   10 * time.Second,
+		},
+	}
+
+	for name, tc := range testCases {
+		t.Run(name, func(t *testing.T) {
+			opts := NewRolloutStatusOptions(genericiooptions.NewTestIOStreamsDiscard())
+			opts.BuilderArgs = tc.resources
+			opts.Revision = tc.revision
+			opts.Timeout = tc.timeout
+
+			err := opts.Validate()
+			if tc.wantErr != "" {
+				if err == nil {
+					t.Fatalf("expected error %q, got nil", tc.wantErr)
+				}
+				if err.Error() != tc.wantErr {
+					t.Fatalf("error = %q, want %q", err.Error(), tc.wantErr)
+				}
+			} else if err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+		})
 	}
 }
