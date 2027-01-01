@@ -61,7 +61,7 @@ type activeQueuer interface {
 	addEventIfAnyInFlight(oldObj, newObj interface{}, event fwk.ClusterEvent) bool
 
 	isLastPoppedEntity(entityLookup framework.QueuedEntityInfo) bool
-	clearPoppedEntity()
+	clearPoppedEntityIfMatches(entityLookup framework.QueuedEntityInfo)
 
 	schedulingCycle() int64
 	done(pod types.UID)
@@ -383,11 +383,13 @@ func (aq *activeQueue) isLastPoppedEntity(entityLookup framework.QueuedEntityInf
 	return aq.lastPoppedEntityKey == queuedEntityKeyFunc(entityLookup)
 }
 
-// clearPoppedEntity clears the last popped entity.
-func (aq *activeQueue) clearPoppedEntity() {
+func (aq *activeQueue) clearPoppedEntityIfMatches(entityLookup framework.QueuedEntityInfo) {
 	aq.lock.Lock()
 	defer aq.lock.Unlock()
-	aq.lastPoppedEntityKey = ""
+	// An asynchronous binding failure must not clear a newer entity's scheduling cycle marker.
+	if aq.lastPoppedEntityKey == queuedEntityKeyFunc(entityLookup) {
+		aq.lastPoppedEntityKey = ""
+	}
 }
 
 // list returns all pods that are in the queue.

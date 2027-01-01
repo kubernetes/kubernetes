@@ -1320,7 +1320,7 @@ func (p *PriorityQueue) AddUnschedulablePodIfNotPresent(ctx context.Context, pIn
 		return nil
 	}
 
-	p.activeQ.clearPoppedEntity()
+	p.activeQ.clearPoppedEntityIfMatches(pInfo)
 	rejectorPlugins := pInfo.UnschedulablePlugins.Union(pInfo.PendingPlugins)
 	if !pInfo.IsResize() {
 		for plugin := range rejectorPlugins {
@@ -1385,7 +1385,7 @@ func (p *PriorityQueue) AddAttemptedPodGroupIfNeeded(logger klog.Logger, pgInfo 
 		return fmt.Errorf("pod group %v is already present in the backoff queue", klog.KObj(pgInfo))
 	}
 
-	p.activeQ.clearPoppedEntity()
+	p.activeQ.clearPoppedEntityIfMatches(pgInfo)
 	// Get the pending pods and put them into the pod group.
 	var pendingPods []*framework.QueuedPodInfo
 	for _, leafPodGroup := range p.workloadForest.getLeafPodGroups(logger, pgInfo) {
