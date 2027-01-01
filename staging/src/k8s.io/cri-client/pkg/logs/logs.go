@@ -302,7 +302,11 @@ func ReadLogs(ctx context.Context, path, containerID string, opts *LogOptions, r
 	if err != nil {
 		return fmt.Errorf("failed to open log file %q: %v", path, err)
 	}
-	defer f.Close()
+	defer func() {
+		if f != nil {
+			_ = f.Close()
+		}
+	}()
 
 	// Search start point based on tail line.
 	var tail int64 = -1
@@ -323,6 +327,11 @@ func ReadLogs(ctx context.Context, path, containerID string, opts *LogOptions, r
 	r := bufio.NewReader(f)
 	// Do not create watcher here because it is not needed if `Follow` is false.
 	var watcher *fsnotify.Watcher
+	defer func() {
+		if watcher != nil {
+			_ = watcher.Close()
+		}
+	}()
 	var parse parseFunc
 	var stop bool
 	isNewLine := true
@@ -358,7 +367,6 @@ func ReadLogs(ctx context.Context, path, containerID string, opts *LogOptions, r
 					if watcher, err = fsnotify.NewWatcher(); err != nil {
 						return fmt.Errorf("failed to create fsnotify watcher: %v", err)
 					}
-					defer watcher.Close()
 					if err := watcher.Add(dir); err != nil {
 						return fmt.Errorf("failed to watch directory %q: %w", dir, err)
 					}
@@ -380,8 +388,7 @@ func ReadLogs(ctx context.Context, path, containerID string, opts *LogOptions, r
 						}
 						return fmt.Errorf("failed to open log file %q: %v", path, err)
 					}
-					defer newF.Close()
-					f.Close()
+					_ = f.Close()
 					f = newF
 					r = bufio.NewReader(f)
 				}
