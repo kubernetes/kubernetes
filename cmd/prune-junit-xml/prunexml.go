@@ -45,33 +45,39 @@ func main() {
 	pkgs := newPackageOwners(*addOwners)
 
 	for _, path := range flag.Args() {
-		fmt.Printf("processing junit xml file : %s\n", path)
-		xmlReader, err := os.Open(path)
-		if err != nil {
-			panic(err)
-		}
-		defer xmlReader.Close()
-		suites, err := fetchXML(xmlReader) // convert MB into bytes (roughly!)
-		if err != nil {
-			panic(err)
-		}
-
-		pruneXML(suites, *maxTextSize*1e6) // convert MB into bytes (roughly!)
-		if *pruneTests {
-			pruneTESTS(suites, pkgs)
-		}
-
-		xmlWriter, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
-		if err != nil {
-			panic(err)
-		}
-		defer xmlWriter.Close()
-		err = streamXML(xmlWriter, suites)
-		if err != nil {
-			panic(err)
-		}
-		fmt.Println("done.")
+		processXMLFile(path, *maxTextSize, *pruneTests, pkgs)
 	}
+}
+
+func processXMLFile(path string, maxTextSize int, pruneTests bool, pkgs *packageOwners) {
+	fmt.Printf("processing junit xml file : %s\n", path)
+	xmlReader, err := os.Open(path)
+	if err != nil {
+		panic(err)
+	}
+	suites, err := fetchXML(xmlReader)
+	_ = xmlReader.Close()
+	if err != nil {
+		panic(err)
+	}
+
+	pruneXML(suites, maxTextSize*1e6) // convert MB into bytes (roughly!)
+	if pruneTests {
+		pruneTESTS(suites, pkgs)
+	}
+
+	xmlWriter, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0666)
+	if err != nil {
+		panic(err)
+	}
+	defer xmlWriter.Close()
+	if err := streamXML(xmlWriter, suites); err != nil {
+		panic(err)
+	}
+	if err := xmlWriter.Close(); err != nil {
+		panic(err)
+	}
+	fmt.Println("done.")
 }
 
 func pruneXML(suites *junitxml.JUnitTestSuites, maxBytes int) {
