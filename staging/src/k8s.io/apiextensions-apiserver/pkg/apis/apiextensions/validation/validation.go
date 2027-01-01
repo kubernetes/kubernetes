@@ -481,7 +481,7 @@ func validateCustomResourceDefinitionSpec(ctx context.Context, spec *apiextensio
 	}
 
 	if len(spec.SelectableFields) > 0 {
-		if spec.Validation == nil {
+		if spec.Validation == nil || spec.Validation.OpenAPIV3Schema == nil {
 			allErrs = append(allErrs, field.Invalid(fldPath.Child("selectableFields"), "", "may only be set when validations.schema is included"))
 		} else {
 			schema, err := structuralschema.NewStructural(spec.Validation.OpenAPIV3Schema)

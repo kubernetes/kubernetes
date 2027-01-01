@@ -4789,6 +4789,35 @@ func TestSelectableFields(t *testing.T) {
 				tooMany("spec", "versions[0]", "selectableFields"),
 			},
 		},
+		{
+			name: "top-level selectableFields with non-nil Validation and nil OpenAPIV3Schema",
+			crd: &apiextensions.CustomResourceDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "plural.group.com"},
+				Spec: apiextensions.CustomResourceDefinitionSpec{
+					Group:   "group.com",
+					Version: "version",
+					Versions: []apiextensions.CustomResourceDefinitionVersion{
+						{Name: "version", Served: true, Storage: true},
+					},
+					Validation:       &apiextensions.CustomResourceValidation{},
+					SelectableFields: []apiextensions.SelectableField{{JSONPath: ".spec.foo"}},
+					Scope:            apiextensions.NamespaceScoped,
+					Names: apiextensions.CustomResourceDefinitionNames{
+						Plural:   "plural",
+						Singular: "singular",
+						Kind:     "Plural",
+						ListKind: "PluralList",
+					},
+					PreserveUnknownFields: ptr.To(false),
+				},
+				Status: apiextensions.CustomResourceDefinitionStatus{
+					StoredVersions: []string{"version"},
+				},
+			},
+			errors: []validationMatch{
+				invalid("spec", "selectableFields"),
+			},
+		},
 	}
 
 	for _, tc := range tests {
