@@ -191,7 +191,7 @@ func testWatch(t *testing.T, watchCacheStallResume bool) {
 	})
 }
 
-func TestWatchResyncSingleTick(t *testing.T) {
+func TestWatchResyncWithoutAnotherTick(t *testing.T) {
 	featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, true)
 	fakeClock := testingclock.NewFakeClock(time.Now())
 	ctx, delegator, _, terminate := setup.SetupWithEtcdServer(t, setup.WithClock(fakeClock), setup.WithMaxResyncEvents(5))
@@ -238,14 +238,9 @@ func TestWatchResyncSingleTick(t *testing.T) {
 		require.Equal(t, watch.Added, ev.Type)
 	}
 
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		storagetesting.ExpectWatchEventsExact(stallEvents).Check(t, w)
-	}()
-	time.Sleep(50 * time.Millisecond)
-	fakeClock.Step(100 * time.Millisecond)
-	<-done
+	// The only tick was for registration. Draining the original live
+	// events must start replay, including when it takes multiple batches.
+	storagetesting.ExpectWatchEventsExact(stallEvents).Check(t, w)
 
 	livePod := &example.Pod{ObjectMeta: metav1.ObjectMeta{Name: "live", Namespace: "ns"}}
 	require.NoError(t, store.Create(ctx, "/pods/ns/live", livePod, livePod, 0))

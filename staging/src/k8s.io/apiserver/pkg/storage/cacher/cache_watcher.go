@@ -22,6 +22,7 @@ import (
 	"maps"
 	"reflect"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"k8s.io/utils/clock"
@@ -57,7 +58,6 @@ const (
 type watcherInput struct {
 	event    *watchCacheEvent
 	interval *watchCacheInterval
-	resyncCh chan<- struct{}
 	err      error
 }
 
@@ -111,6 +111,11 @@ type cacheWatcher struct {
 	// watcher was registered or last resynced. The watcher got the events up to
 	// it from the watch cache, and the dispatcher can still have them in its queue.
 	syncedResourceVersion uint64
+
+	// A failed enqueue arms one wakeup. The input may still contain
+	// only live events when the watcher first stalls.
+	resyncCh      chan<- struct{}
+	refillPending atomic.Bool
 }
 
 func newCacheWatcher(
@@ -184,11 +189,27 @@ func (c *cacheWatcher) stopLocked() {
 	}
 }
 
-func (c *cacheWatcher) nonblockingAdd(event *watchCacheEvent) bool {
-	return c.nonblockingAddWithResync(event, nil)
+func (c *cacheWatcher) armRefill() {
+	c.refillPending.Store(true)
+	// The consumer may already have drained the queue before we armed it.
+	c.notifyRefill()
 }
 
-func (c *cacheWatcher) nonblockingAddWithResync(event *watchCacheEvent, resyncCh chan<- struct{}) bool {
+func (c *cacheWatcher) notifyRefill() {
+	// Leave some work for the consumer while resync acquires the cache
+	// locks, but wait for room for a batch to avoid a wakeup per event.
+	if !c.refillPending.Load() || len(c.input) > cap(c.input)/4 {
+		return
+	}
+	if c.refillPending.CompareAndSwap(true, false) {
+		select {
+		case c.resyncCh <- struct{}{}:
+		default:
+		}
+	}
+}
+
+func (c *cacheWatcher) nonblockingAdd(event *watchCacheEvent) bool {
 	// if the bookmarkAfterResourceVersion hasn't been seen
 	// we will try to deliver a bookmark event every second.
 	// the following check will discard a bookmark event
@@ -198,7 +219,7 @@ func (c *cacheWatcher) nonblockingAddWithResync(event *watchCacheEvent, resyncCh
 		return false
 	}
 	select {
-	case c.input <- watcherInput{event: event, resyncCh: resyncCh}:
+	case c.input <- watcherInput{event: event}:
 		c.markBookmarkAfterRvAsReceived(event)
 		c.dispatchedResourceVersion = max(c.dispatchedResourceVersion, event.ResourceVersion)
 		return true
@@ -552,15 +573,6 @@ func (c *cacheWatcher) process(ctx context.Context) {
 					return
 				}
 				c.processEvent(item.event, resourceVersion)
-				// Wait until the input buffer is empty rather than signaling on every
-				// consumed event to batch catchup refills and avoid waking resyncWatchers
-				// (and acquiring watchCache/cacher locks) per event.
-				if item.resyncCh != nil && len(c.input) == 0 {
-					select {
-					case item.resyncCh <- struct{}{}:
-					default:
-					}
-				}
 			case item.err != nil:
 				c.sendWatchError(item.err)
 				return
@@ -571,6 +583,7 @@ func (c *cacheWatcher) process(ctx context.Context) {
 				}
 				return
 			}
+			c.notifyRefill()
 		case <-ctx.Done():
 			return
 		}
