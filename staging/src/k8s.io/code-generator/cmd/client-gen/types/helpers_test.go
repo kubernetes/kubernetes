@@ -29,4 +29,11 @@ func TestVersionSort(t *testing.T) {
 	if !reflect.DeepEqual(unsortedVersions, expected) {
 		t.Errorf("expected %#v\ngot %#v", expected, unsortedVersions)
 	}
+
+	multiDigit := []string{"v11beta1", "v1beta1", "v1alpha1", "v2"}
+	expectedMultiDigit := []string{"v1alpha1", "v1beta1", "v11beta1", "v2"}
+	sort.Sort(sortableSliceOfVersions(multiDigit))
+	if !reflect.DeepEqual(multiDigit, expectedMultiDigit) {
+		t.Errorf("expected %#v\ngot %#v", expectedMultiDigit, multiDigit)
+	}
 }
