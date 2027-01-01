@@ -163,6 +163,8 @@ func init() {
 			},
 			"spec.template.spec.restartPolicy": {
 				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
 			},
 			"spec.template.spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},

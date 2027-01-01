@@ -109,6 +109,11 @@ func TestDeclarativeValidate(t *testing.T) {
 		}
 
 		for _, tc := range poddeclarativevalidation.InvalidPodSpecTestcases(field.NewPath("spec", "template", "spec")) {
+			if tc.ID == "restartPolicy_required" {
+				tc.ExpectedErrs = append(tc.ExpectedErrs, field.NotSupported(field.NewPath("spec", "template", "spec", "restartPolicy"), api.RestartPolicy(""), []api.RestartPolicy{api.RestartPolicyAlways}).MarkFromImperative())
+			} else if tc.ID == "restartPolicy_notSupported" {
+				tc.ExpectedErrs = append(tc.ExpectedErrs, field.NotSupported(field.NewPath("spec", "template", "spec", "restartPolicy"), api.RestartPolicy("Invalid"), []api.RestartPolicy{api.RestartPolicyAlways}).MarkFromImperative())
+			}
 			testCases["podspec:"+tc.ID] = testCase{
 				input:        mkReplicaSet(tweakPodSpec(tc.Tweaks...)),
 				expectedErrs: tc.ExpectedErrs,

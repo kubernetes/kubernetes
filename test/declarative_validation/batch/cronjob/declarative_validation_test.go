@@ -393,6 +393,11 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 	}
 
 	for _, tc := range poddeclarativevalidation.InvalidPodSpecTestcases(field.NewPath("spec", "jobTemplate", "spec", "template", "spec")) {
+		if tc.ID == "restartPolicy_required" {
+			tc.ExpectedErrs = append(tc.ExpectedErrs, field.Required(field.NewPath("spec", "jobTemplate", "spec", "template", "spec", "restartPolicy"), "").MarkFromImperative())
+		} else if tc.ID == "restartPolicy_notSupported" {
+			tc.ExpectedErrs = append(tc.ExpectedErrs, field.NotSupported(field.NewPath("spec", "jobTemplate", "spec", "template", "spec", "restartPolicy"), api.RestartPolicy("Invalid"), []api.RestartPolicy{}).MarkFromImperative())
+		}
 		testCases["podspec:"+tc.ID] = testCase{
 			input:        mkCronJob(tweakPodSpec(tc.Tweaks...)),
 			expectedErrs: tc.ExpectedErrs,
