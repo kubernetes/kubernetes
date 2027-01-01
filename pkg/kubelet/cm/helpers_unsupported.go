@@ -85,6 +85,10 @@ func CPUSharesEqualAfterV2RoundTrip(allocatedShares, readbackShares uint64) bool
 	return false
 }
 
+func IsDefaultCgroupV2CPUShares(readbackShares uint64) bool {
+	return false
+}
+
 func CPULimitsFromConfig(podConfig *ResourceConfig) *resource.Quantity {
 	return nil
 }
