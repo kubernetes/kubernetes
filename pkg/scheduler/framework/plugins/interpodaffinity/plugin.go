@@ -385,6 +385,14 @@ func (pl *InterPodAffinity) isSchedulableAfterNodeChange(logger klog.Logger, pod
 		return fwk.Queue, err
 	}
 
+	// Without required terms of its own, the pod could only have been rejected
+	// by this plugin because of an existing pod's anti-affinity.
+	if originalNode == nil && len(terms) == 0 && len(antiTerms) == 0 {
+		logger.V(5).Info("A new node may avoid an existing pod's anti-affinity conflict",
+			"pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+		return fwk.Queue, nil
+	}
+
 	// When queuing this Pod:
 	// - 1. A new node is added, the pod may become schedulable.
 	// - 2. The original node have the pod anti-affinity topologyKey but the modified node does not, the pod may become schedulable.

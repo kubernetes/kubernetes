@@ -596,6 +596,12 @@ func Test_isSchedulableAfterNodeChange(t *testing.T) {
 		},
 		// anti-affinity
 		{
+			name:         "add a new node when only an existing pod's anti-affinity blocks the target pod",
+			pod:          st.MakePod().Name("batch").Label("app", "batch").Obj(),
+			newNode:      st.MakeNode().Name("node-b").Label(v1.LabelHostname, "node-b").Obj(),
+			expectedHint: fwk.Queue,
+		},
+		{
 			name:         "add a new node with matched pod anti-affinity topologyKey",
 			pod:          st.MakePod().Name("p").PodAntiAffinity("zone", &metav1.LabelSelector{MatchLabels: map[string]string{"another": "label"}}, st.PodAntiAffinityWithRequiredReq).Obj(),
 			newNode:      st.MakeNode().Name("node-a").Label("zone", "zone1").Obj(),
