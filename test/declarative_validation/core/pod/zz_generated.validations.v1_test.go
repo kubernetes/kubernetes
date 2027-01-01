@@ -151,6 +151,10 @@ func init() {
 			"spec.podNetwork": {
 				{ErrorType: "FieldValueNotSupported"},
 			},
+			"spec.restartPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+				{ErrorType: "FieldValueRequired"},
+			},
 			"spec.schedulingGroup": {
 				{ErrorType: "FieldValueForbidden", Origin: "dependentForbidden"},
 			},

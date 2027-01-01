@@ -140,6 +140,11 @@ func testDeclarativeValidate(t *testing.T, apiVersion string) {
 	}
 
 	for _, tc := range poddeclarativevalidation.InvalidPodSpecTestcases(field.NewPath("spec", "template", "spec")) {
+		if tc.ID == "restartPolicy_required" {
+			tc.ExpectedErrs = append(tc.ExpectedErrs, field.NotSupported(field.NewPath("spec", "template", "spec", "restartPolicy"), api.RestartPolicy(""), []api.RestartPolicy{api.RestartPolicyAlways}).MarkAlpha())
+		} else if tc.ID == "restartPolicy_notSupported" {
+			tc.ExpectedErrs = append(tc.ExpectedErrs, field.NotSupported(field.NewPath("spec", "template", "spec", "restartPolicy"), api.RestartPolicy("Invalid"), []api.RestartPolicy{api.RestartPolicyAlways}).MarkAlpha())
+		}
 		testCases["podspec:"+tc.ID] = testCase{
 			input:        mkValidStatefulSet(tweakPodSpec(tc.Tweaks...)),
 			expectedErrs: tc.ExpectedErrs,

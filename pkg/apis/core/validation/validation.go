@@ -4329,10 +4329,10 @@ func validateRestartPolicy(restartPolicy *core.RestartPolicy, fldPath *field.Pat
 	case core.RestartPolicyAlways, core.RestartPolicyOnFailure, core.RestartPolicyNever:
 		break
 	case "":
-		allErrors = append(allErrors, field.Required(fldPath, ""))
+		allErrors = append(allErrors, field.Required(fldPath, "").MarkCoveredByDeclarative())
 	default:
 		validValues := []core.RestartPolicy{core.RestartPolicyAlways, core.RestartPolicyOnFailure, core.RestartPolicyNever}
-		allErrors = append(allErrors, field.NotSupported(fldPath, *restartPolicy, validValues))
+		allErrors = append(allErrors, field.NotSupported(fldPath, *restartPolicy, validValues).MarkCoveredByDeclarative())
 	}
 
 	return allErrors

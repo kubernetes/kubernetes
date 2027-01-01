@@ -4034,7 +4034,7 @@ type ImageVolumeStatus struct {
 // If none of the following policies is specified, the default one
 // is RestartPolicyAlways.
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.39")=+k8s:enum
 type RestartPolicy string
 
 const (
@@ -4584,6 +4584,7 @@ type PodSpec struct {
 	// Default to Always.
 	// More info: https://kubernetes.io/docs/concepts/workloads/pods/pod-lifecycle/#restart-policy
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:required
 	RestartPolicy RestartPolicy `json:"restartPolicy,omitempty" protobuf:"bytes,3,opt,name=restartPolicy,casttype=RestartPolicy"`
 	// terminationGracePeriodSeconds is the optional duration in seconds the pod needs to terminate gracefully. May be decreased in delete request.
 	// Value must be non-negative integer. The value zero indicates stop immediately via

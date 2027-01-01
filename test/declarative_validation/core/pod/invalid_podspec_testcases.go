@@ -66,6 +66,20 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 				field.NotSupported(fldPath.Child("podNetwork"), core.PodNetwork("Bridge"), []core.PodNetwork{}),
 			},
 		},
+		{
+			ID:     "restartPolicy_required",
+			Tweaks: []podtest.Tweak{podtest.SetRestartPolicy("")},
+			ExpectedErrs: field.ErrorList{
+				field.Required(fldPath.Child("restartPolicy"), "").MarkAlpha(),
+			},
+		},
+		{
+			ID:     "restartPolicy_notSupported",
+			Tweaks: []podtest.Tweak{podtest.SetRestartPolicy(core.RestartPolicy("Invalid"))},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("restartPolicy"), core.RestartPolicy("Invalid"), []core.RestartPolicy{}).MarkAlpha(),
+			},
+		},
 	}
 	return append(testcases, securityProfileOCITestcases(fldPath)...)
 }

@@ -1453,7 +1453,37 @@ func Validate_PodSpec(
 		errs = append(errs, fn(fldPath.Child("ephemeralContainers"), obj.EphemeralContainers, oldVal, oldObj != nil)...)
 	}
 
-	// field corev1.PodSpec.RestartPolicy has no validation
+	{ // field corev1.PodSpec.RestartPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.RestartPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.RequiredValue(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				errs = append(errs, e...)
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_RestartPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSpec) *corev1.RestartPolicy {
+				return &oldObj.RestartPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("restartPolicy"), &obj.RestartPolicy, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSpec.TerminationGracePeriodSeconds has no validation
 
 	{ // field corev1.PodSpec.ActiveDeadlineSeconds
@@ -2189,6 +2219,21 @@ func Validate_ResourceQuota(
 
 	// field corev1.ResourceQuota.Spec has no validation
 	// field corev1.ResourceQuota.Status has no validation
+	return errs
+}
+
+var symbolsForRestartPolicy = sets.New(corev1.RestartPolicyAlways, corev1.RestartPolicyNever, corev1.RestartPolicyOnFailure)
+
+// Validate_RestartPolicy validates an instance of RestartPolicy according
+// to declarative validation rules in the API schema.
+func Validate_RestartPolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.RestartPolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForRestartPolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
 	return errs
 }
 
