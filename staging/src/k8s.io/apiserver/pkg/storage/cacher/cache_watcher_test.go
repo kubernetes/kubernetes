@@ -830,3 +830,30 @@ func TestGetShallowCopyObject(t *testing.T) {
 		}
 	})
 }
+
+func TestStalledWatcherRefill(t *testing.T) {
+	for _, size := range []int{1, 4, 100} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			wake := make(chan struct{}, 1)
+			w := &cacheWatcher{input: make(chan watcherInput, size), resyncCh: wake}
+			for range size {
+				w.input <- watcherInput{}
+			}
+			w.armRefill()
+			for len(w.input) > size/4 {
+				require.Empty(t, wake)
+				<-w.input
+				w.notifyRefill()
+			}
+			require.Len(t, wake, 1)
+			<-wake
+			w.notifyRefill()
+			require.Empty(t, wake, "only one wakeup per stall")
+
+			// The consumer can drain the queue before finishDispatching
+			// moves the watcher out of the live dispatch set.
+			w.armRefill()
+			require.Len(t, wake, 1)
+		})
+	}
+}

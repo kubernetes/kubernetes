@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/stretchr/testify/require"
+
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -44,7 +46,7 @@ import (
 // Register skips while the gate is off. It must run before the test creates
 // its Cachers, because a Cacher keeps the series that it resolved when it was
 // created.
-func newResyncMetricsRegistry(t *testing.T) compbasemetrics.KubeRegistry {
+func newResyncMetricsRegistry(t testing.TB) compbasemetrics.KubeRegistry {
 	registry := compbasemetrics.NewKubeRegistry()
 	registry.MustRegister(metrics.StalledWatchers, metrics.WatcherStalls, metrics.WatcherSkippedEvents)
 	registry.Reset()
@@ -55,12 +57,12 @@ func newResyncMetricsRegistry(t *testing.T) compbasemetrics.KubeRegistry {
 // resyncMetricsTest drives one Cacher.
 type resyncMetricsTest struct {
 	*Cacher
-	t        *testing.T
+	t        testing.TB
 	registry compbasemetrics.KubeRegistry
 	rv       uint64
 }
 
-func newResyncMetricsTest(t *testing.T, registry compbasemetrics.KubeRegistry, c clock.WithTicker) *resyncMetricsTest {
+func newResyncMetricsTest(t testing.TB, registry compbasemetrics.KubeRegistry, c clock.WithTicker) *resyncMetricsTest {
 	cacher, _, err := newTestCacherWithoutSyncing(&cachertesting.MockStorage{}, c)
 	if err != nil {
 		t.Fatal(err)
@@ -104,27 +106,43 @@ func (c *resyncMetricsTest) openStalled(n int) []watch.Interface {
 	for i := range watches {
 		watches[i] = c.open()
 	}
-	// More than a watcher's input and result channels hold.
-	c.add(100)
+	c.stall(watches...)
 	return watches
 }
 
-// read reads w until it delivers upTo or ends.
-func (c *resyncMetricsTest) read(w watch.Interface, upTo uint64) {
+func (c *resyncMetricsTest) stall(watches ...watch.Interface) {
+	c.t.Helper()
+	// A single burst can fill input, trigger a refill as the consumer
+	// moves events to result, and stall again. Fill result first so
+	// that each watcher stalls exactly once.
+	for _, w := range watches {
+		input := w.(*cacheWatcher).input
+		require.Eventually(c.t, func() bool { return len(input) == 0 }, wait.ForeverTestTimeout, time.Millisecond)
+	}
+	c.add(cap(watches[0].ResultChan()))
+	for _, w := range watches {
+		result := w.ResultChan()
+		require.Eventually(c.t, func() bool { return len(result) == cap(result) }, wait.ForeverTestTimeout, time.Millisecond)
+	}
+	c.add(cap(watches[0].(*cacheWatcher).input) + 10)
+}
+
+// read reads w until it delivers upTo or ends and reports whether it caught up.
+func (c *resyncMetricsTest) read(w watch.Interface, upTo uint64) bool {
 	c.t.Helper()
 	timeout := time.After(wait.ForeverTestTimeout)
 	for {
 		select {
 		case event, ok := <-w.ResultChan():
 			if !ok {
-				return
+				return false
 			}
 			object := event.Object
 			if cacheable, isCacheable := object.(runtime.CacheableObject); isCacheable {
 				object = cacheable.GetObject()
 			}
 			if pod, isPod := object.(*example.Pod); isPod && pod.ResourceVersion == fmt.Sprint(upTo) {
-				return
+				return true
 			}
 		case <-timeout:
 			c.t.Fatalf("timed out waiting for %d", upTo)
@@ -321,4 +339,26 @@ func TestWatcherSkippedEventsMetric(t *testing.T) {
 	c.add(1)
 	c.read(w, c.rv)
 	c.expectMetrics(0, 0, 1)
+}
+
+// BenchmarkStalledWatchRecovery reports the time from resuming reads to
+// catching up. The full iteration also includes filling the queues and
+// waiting for the dispatcher to mark the watcher stalled.
+func BenchmarkStalledWatchRecovery(b *testing.B) {
+	featuregatetesting.SetFeatureGateDuringTest(b, utilfeature.DefaultFeatureGate, features.WatchCacheStallResume, true)
+	c := newResyncMetricsTest(b, newResyncMetricsRegistry(b), clock.RealClock{})
+	w := c.open()
+	defer w.Stop()
+
+	var recovery time.Duration
+	for b.Loop() {
+		c.stall(w)
+		c.waitUnsynced(1)
+		start := time.Now()
+		if !c.read(w, c.rv) {
+			b.Fatalf("watch closed before reaching resource version %d", c.rv)
+		}
+		recovery += time.Since(start)
+	}
+	b.ReportMetric(float64(recovery.Nanoseconds())/float64(b.N), "recovery-ns/op")
 }

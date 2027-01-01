@@ -363,7 +363,7 @@ type Cacher struct {
 	// unsyncedWatchers is a map that need to be synchronized before sending events.
 	unsyncedWatchers watchersMap
 	// stalledResyncCh wakes background resynchronization when a stalled watcher
-	// drains its input buffer or a resync pass hits maxResyncEvents.
+	// has room for a batch or a resync pass hits maxResyncEvents.
 	stalledResyncCh chan struct{}
 	// nextResyncResourceVersion is the round-robin cursor across stalled watcher
 	// resync passes: watchers at or above this resourceVersion are served before
@@ -617,19 +617,16 @@ func (c *Cacher) resyncWatchers() {
 		scopeWatchers: make(map[namespacedName]watchersMap),
 		indexWatchers: make(map[string]watchersMap),
 	}
-	skippedWatcher := false
 	for _, watcher := range stalledWatchersList {
 		if watcher.dispatchedResourceVersion < rsyncMinResourceVersion {
-			skippedWatcher = skippedWatcher || len(watcher.input) == 0
+			// This pass may have consumed the wakeup for a watcher behind the cursor.
+			watcher.armRefill()
 			continue
 		}
 		stalledWatchers.addWatcher(watcher)
 	}
 
 	c.resyncStalledWatchersLocked(&stalledWatchers, rsyncMinResourceVersion)
-	if skippedWatcher {
-		c.triggerStalledResync()
-	}
 }
 
 func (c *Cacher) rsyncInitialWatchersAndReturnStalledLocked() []*cacheWatcher {
@@ -655,6 +652,9 @@ func (c *Cacher) rsyncInitialWatchersAndReturnStalledLocked() []*cacheWatcher {
 		}
 
 		if len(watcher.input) == cap(watcher.input) {
+			// The previous pass may have filled the last slot exactly
+			// at its scan limit, without encountering a failed enqueue.
+			watcher.armRefill()
 			continue
 		}
 		if err := c.watchCache.history.checkResourceVersionLocked(watcher.dispatchedResourceVersion); err != nil {
@@ -726,7 +726,8 @@ func (c *Cacher) resyncStalledWatchersLocked(stalledWatchers *indexedWatchers, m
 			if eventToSend == nil {
 				eventToSend = c.prepareEventForDispatch(rawEvent)
 			}
-			if !watcher.nonblockingAddWithResync(eventToSend, c.stalledResyncCh) {
+			if !watcher.nonblockingAdd(eventToSend) {
+				watcher.armRefill()
 				stalledWatchers.deleteWatcher(watcher)
 				if stalledWatchers.empty() {
 					break
@@ -756,6 +757,7 @@ func (c *Cacher) deleteUnsyncedWatcherLocked(watcher *cacheWatcher) {
 	}
 	c.unsyncedWatchers.deleteWatcher(watcher)
 	if watcher.synced.IsNotified() {
+		watcher.refillPending.Store(false)
 		c.resyncMetrics.StalledWatchers.Dec()
 	}
 }
@@ -958,6 +960,7 @@ func (c *Cacher) watch(ctx context.Context, key string, requestedWatchRV uint64,
 }
 
 func (c *Cacher) registerWatcherLocked(watcher *cacheWatcher, cacheInterval *watchCacheInterval) {
+	watcher.resyncCh = c.stalledResyncCh
 	watcher.dispatchedResourceVersion = cacheInterval.resourceVersion
 	watcher.syncedResourceVersion = cacheInterval.resourceVersion
 	c.watchers.addWatcher(watcher)
@@ -1575,6 +1578,7 @@ func (c *Cacher) finishDispatching() {
 			c.unsyncedWatchers.addWatcher(watcher)
 			c.resyncMetrics.Stalls.Inc()
 			c.resyncMetrics.StalledWatchers.Inc()
+			watcher.armRefill()
 		}
 	}
 	clear(c.blockedWatchers)
