@@ -4884,6 +4884,8 @@ func TestQuantityAsApproximateFloat64(t *testing.T) {
 		{decQuantity(1, -330, DecimalSI), 0, nil},
 		{decQuantity(-1, -330, DecimalSI), 0, nil},
 		{bigDecQuantity(new(big.Int).Exp(big.NewInt(10), big.NewInt(100), nil), -400, DecimalSI), 0, nil},
+		{decQuantity(1000000000000000001, -325, DecimalSI), 0, nil},
+		{decQuantity(-1000000000000000001, -325, DecimalSI), 0, nil},
 
 		{intQuantity(5, math.MinInt32, DecimalSI), 0, nil},
 		{*NewDecimalQuantity(*inf.NewDec(5, math.MinInt32), DecimalSI), math.Inf(1), nil},
@@ -4999,6 +5001,9 @@ func TestQuantityAsFloat64Slow(t *testing.T) {
 		{decQuantity(-1, -330, DecimalSI), 0, nil},
 		// 10^100 * 10^-400 is within range even though 10^-400 is not.
 		{bigDecQuantity(new(big.Int).Exp(big.NewInt(10), big.NewInt(100), nil), -400, DecimalSI), 1e-300, nil},
+		// Large unscaled value with scale < -324 that is still a normal float64.
+		{decQuantity(1000000000000000001, -325, DecimalSI), 1e-307, nil},
+		{decQuantity(-1000000000000000001, -325, DecimalSI), -1e-307, nil},
 
 		{intQuantity(5, math.MinInt32, DecimalSI), 0, nil},
 		{*NewDecimalQuantity(*inf.NewDec(5, math.MinInt32), DecimalSI), math.Inf(1), nil},
