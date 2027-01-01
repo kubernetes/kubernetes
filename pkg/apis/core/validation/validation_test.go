@@ -36185,3 +36185,55 @@ func TestValidatePodVolumeStatusesFeatureGateInteraction(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateLoadBalancerSourceRangesErrorPath(t *testing.T) {
+	testCases := []struct {
+		name         string
+		serviceType  core.ServiceType
+		sourceRanges []string
+		expectedErrs field.ErrorList
+	}{{
+		name:         "source ranges on a service that is not a load balancer",
+		serviceType:  core.ServiceTypeClusterIP,
+		sourceRanges: []string{"10.0.0.0/8"},
+		expectedErrs: field.ErrorList{
+			field.Forbidden(field.NewPath("spec", "loadBalancerSourceRanges"), ""),
+		},
+	}, {
+		name:         "invalid CIDR",
+		serviceType:  core.ServiceTypeLoadBalancer,
+		sourceRanges: []string{"10.0.0.0/8", "not-a-cidr"},
+		expectedErrs: field.ErrorList{
+			field.Invalid(field.NewPath("spec", "loadBalancerSourceRanges").Index(1), "not-a-cidr", ""),
+		},
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			svc := makeValidService()
+			svc.Spec.Type = tc.serviceType
+			if tc.serviceType == core.ServiceTypeLoadBalancer {
+				svc.Spec.ExternalTrafficPolicy = core.ServiceExternalTrafficPolicyCluster
+				svc.Spec.AllocateLoadBalancerNodePorts = ptr.To(true)
+			}
+			svc.Spec.LoadBalancerSourceRanges = tc.sourceRanges
+
+			matcher := field.ErrorMatcher{}.ByType().ByField()
+			matcher.Test(t, tc.expectedErrs, ValidateServiceCreate(&svc))
+		})
+	}
+}
+
+func TestValidatePodConditionsTypeErrorPath(t *testing.T) {
+	conditions := []core.PodCondition{
+		{Type: core.PodReady, Status: core.ConditionTrue},
+		{Type: "invalid condition type", Status: core.ConditionTrue},
+	}
+	fldPath := field.NewPath("status", "conditions")
+	expectedErrs := field.ErrorList{
+		field.Invalid(fldPath.Index(1).Child("type"), "invalid condition type", ""),
+	}
+
+	matcher := field.ErrorMatcher{}.ByType().ByField()
+	matcher.Test(t, expectedErrs, validatePodConditions(conditions, fldPath))
+}

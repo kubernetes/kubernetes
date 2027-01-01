@@ -6454,7 +6454,7 @@ func validatePodConditions(conditions []core.PodCondition, fldPath *field.Path) 
 		if systemConditions.Has(condition.Type) {
 			continue
 		}
-		allErrs = append(allErrs, ValidateQualifiedName(string(condition.Type), fldPath.Index(i).Child("Type"))...)
+		allErrs = append(allErrs, ValidateQualifiedName(string(condition.Type), fldPath.Index(i).Child("type"))...)
 	}
 	return allErrs
 }
@@ -7691,7 +7691,7 @@ func validateService(service, oldService *core.Service) field.ErrorList {
 	// need to be fixed. Note that even with the tighter CIDR validation we still
 	// allow excess whitespace, because that is effectively part of the API.
 	if len(service.Spec.LoadBalancerSourceRanges) > 0 {
-		fieldPath := specPath.Child("LoadBalancerSourceRanges")
+		fieldPath := specPath.Child("loadBalancerSourceRanges")
 
 		if service.Spec.Type != core.ServiceTypeLoadBalancer {
 			allErrs = append(allErrs, field.Forbidden(fieldPath, "may only be used when `type` is 'LoadBalancer'"))
