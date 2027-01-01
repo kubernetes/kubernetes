@@ -187,7 +187,7 @@ func (h *peerProxyHandler) WrapHandler(handler http.Handler) http.Handler {
 			return
 		}
 
-		peerEndpoints, err := h.resolveServingLocation(peerServerIDs)
+		peerEndpoints, err := h.resolveServingLocation(ctx, peerServerIDs)
 		if err != nil {
 			metrics.IncPeerProxyError(ctx, metrics.ProxyErrorEndpointResolution, gvr.Group, gvr.Version, gvr.Resource)
 			gv := schema.GroupVersion{Group: gvr.Group, Version: gvr.Version}
@@ -203,12 +203,12 @@ func (h *peerProxyHandler) WrapHandler(handler http.Handler) http.Handler {
 }
 
 // resolveServingLocation resolves the host:port addresses for the given peer IDs.
-func (h *peerProxyHandler) resolveServingLocation(peerIDs []string) ([]string, error) {
+func (h *peerProxyHandler) resolveServingLocation(ctx context.Context, peerIDs []string) ([]string, error) {
 	var peerServerEndpoints []string
 	var errs []error
 
 	for _, id := range peerIDs {
-		hostPort, err := h.hostportInfo(id)
+		hostPort, err := h.hostportInfo(ctx, id)
 		if err != nil {
 			errs = append(errs, err)
 			continue
@@ -225,8 +225,8 @@ func (h *peerProxyHandler) resolveServingLocation(peerIDs []string) ([]string, e
 	return peerServerEndpoints, errors.Join(errs...)
 }
 
-func (h *peerProxyHandler) hostportInfo(apiserverKey string) (string, error) {
-	hostPort, err := h.reconciler.GetEndpoint(apiserverKey)
+func (h *peerProxyHandler) hostportInfo(ctx context.Context, apiserverKey string) (string, error) {
+	hostPort, err := h.reconciler.GetEndpoint(ctx, apiserverKey)
 	if err != nil {
 		return "", err
 	}

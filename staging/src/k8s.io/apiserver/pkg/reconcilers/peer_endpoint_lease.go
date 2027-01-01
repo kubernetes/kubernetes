@@ -59,12 +59,12 @@ type peerEndpointLeases struct {
 }
 
 type PeerEndpointLeaseReconciler interface {
-	// GetEndpoint retrieves the endpoint for a given apiserverId
-	GetEndpoint(serverId string) (string, error)
+	// GetEndpoint retrieves the endpoint for a given API server ID.
+	GetEndpoint(ctx context.Context, serverID string) (string, error)
 	// UpdateLease updates the ip and port of peer servers
-	UpdateLease(serverId string, ip string, endpointPorts []corev1.EndpointPort) error
+	UpdateLease(ctx context.Context, serverID string, ip string, endpointPorts []corev1.EndpointPort) error
 	// RemoveEndpoints removes this apiserver's peer endpoint lease.
-	RemoveLease(serverId string) error
+	RemoveLease(ctx context.Context, serverID string) error
 	// Destroy cleans up everything on shutdown.
 	Destroy()
 	// StopReconciling turns any later ReconcileEndpoints call into a noop.
@@ -103,7 +103,7 @@ func NewPeerEndpointLeaseReconciler(config *storagebackend.ConfigForResource, ba
 type PeerEndpointLeaseController struct {
 	reconciler       PeerEndpointLeaseReconciler
 	endpointInterval time.Duration
-	serverId         string
+	serverID         string
 	// peeraddress stores the IP and port of this kube-apiserver. Used by peer kube-apiservers to
 	// route request to this apiserver in case of a version skew.
 	peeraddress string
@@ -115,11 +115,11 @@ type PeerEndpointLeaseController struct {
 	stopOnce sync.Once
 }
 
-func New(serverId string, peeraddress string,
+func New(serverID string, peeraddress string,
 	reconciler PeerEndpointLeaseReconciler, endpointInterval time.Duration, client kubernetes.Interface) *PeerEndpointLeaseController {
 	return &PeerEndpointLeaseController{
 		reconciler: reconciler,
-		serverId:   serverId,
+		serverID:   serverID,
 		// peeraddress stores the IP and port of this kube-apiserver. Used by peer kube-apiservers to
 		// route request to this apiserver in case of a version skew.
 		peeraddress:      peeraddress,
@@ -131,42 +131,46 @@ func New(serverId string, peeraddress string,
 
 // Start begins the peer endpoint lease reconciler loop that must exist for bootstrapping
 // a cluster.
-func (c *PeerEndpointLeaseController) Start(stopCh <-chan struct{}) {
-	localStopCh := make(chan struct{})
+func (c *PeerEndpointLeaseController) Start(ctx context.Context) {
+	runCtx, cancel := context.WithCancel(ctx)
 	go func() {
-		defer close(localStopCh)
+		defer cancel()
 		select {
-		case <-stopCh: // from Start
+		case <-ctx.Done(): // from Start
 		case <-c.stopCh: // from Stop
 		}
 	}()
-	go c.Run(localStopCh)
+	go c.Run(runCtx)
 }
 
 // RunPeerEndpointReconciler periodically updates the peer endpoint leases
-func (c *PeerEndpointLeaseController) Run(stopCh <-chan struct{}) {
+func (c *PeerEndpointLeaseController) Run(ctx context.Context) {
 	// wait until process is ready
-	wait.PollImmediateUntil(100*time.Millisecond, func() (bool, error) {
+	if err := wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
 		var code int
-		c.client.CoreV1().RESTClient().Get().AbsPath("/readyz").Do(context.TODO()).StatusCode(&code)
+		c.client.CoreV1().RESTClient().Get().AbsPath("/readyz").Do(ctx).StatusCode(&code)
 		return code == http.StatusOK, nil
-	}, stopCh)
+	}); err != nil {
+		return
+	}
 
-	wait.NonSlidingUntil(func() {
-		if err := c.UpdatePeerEndpointLeases(); err != nil {
-			runtime.HandleError(fmt.Errorf("unable to update peer endpoint leases: %v", err))
+	wait.NonSlidingUntilWithContext(ctx, func(ctx context.Context) {
+		if err := c.UpdatePeerEndpointLeases(ctx); err != nil {
+			runtime.HandleErrorWithContext(ctx, err, "Unable to update peer endpoint leases")
 		}
-	}, c.endpointInterval, stopCh)
+	}, c.endpointInterval)
 }
 
 // Stop cleans up this apiserver's peer endpoint leases.
 func (c *PeerEndpointLeaseController) Stop() {
+	cleanupCtx := context.Background()
+	logger := klog.FromContext(cleanupCtx)
 	c.stopOnce.Do(func() {
 		close(c.stopCh)
 		finishedReconciling := make(chan struct{})
 		go func() {
 			defer close(finishedReconciling)
-			klog.Infof("Shutting down peer endpoint lease reconciler")
+			logger.Info("Shutting down peer endpoint lease reconciler")
 			// stop reconciliation
 			c.reconciler.StopReconciling()
 
@@ -175,8 +179,8 @@ func (c *PeerEndpointLeaseController) Stop() {
 			// holds it for as long as etcd does not answer.
 			c.lock.Lock()
 			defer c.lock.Unlock()
-			if err := c.reconciler.RemoveLease(c.serverId); err != nil {
-				klog.Errorf("Unable to remove peer endpoint leases: %v", err)
+			if err := c.reconciler.RemoveLease(cleanupCtx, c.serverID); err != nil {
+				logger.Error(err, "Unable to remove peer endpoint leases")
 			}
 			c.reconciler.Destroy()
 		}()
@@ -186,13 +190,13 @@ func (c *PeerEndpointLeaseController) Stop() {
 			// done
 		case <-time.After(2 * c.endpointInterval):
 			// don't block server shutdown forever if we can't reach etcd to remove ourselves
-			klog.Warning("peer_endpoint_controller's RemoveEndpoints() timed out")
+			logger.Info("Timed out waiting for peer endpoint lease cleanup")
 		}
 	})
 }
 
 // UpdatePeerEndpointLeases attempts to update the peer endpoint leases.
-func (c *PeerEndpointLeaseController) UpdatePeerEndpointLeases() error {
+func (c *PeerEndpointLeaseController) UpdatePeerEndpointLeases(ctx context.Context) error {
 	host, port, err := net.SplitHostPort(c.peeraddress)
 	if err != nil {
 		return err
@@ -211,7 +215,7 @@ func (c *PeerEndpointLeaseController) UpdatePeerEndpointLeases() error {
 	// Refresh the TTL on our key, independently of whether any error or
 	// update conflict happens below. This makes sure that at least some of
 	// the servers will add our endpoint lease.
-	if err := c.reconciler.UpdateLease(c.serverId, host, endpointPorts); err != nil {
+	if err := c.reconciler.UpdateLease(ctx, c.serverID, host, endpointPorts); err != nil {
 		return err
 	}
 	return nil
@@ -224,10 +228,11 @@ func (c *PeerEndpointLeaseController) UpdatePeerEndpointLeases() error {
 // different ports
 
 // It will also do the following if UnknownVersionInteroperabilityProxy feature is enabled
-// 1. store the apiserverId as a label
+// 1. store the API server ID as a label
 // 2. store the values passed to --peer-advertise-ip and --peer-advertise-port flags to kube-apiserver as an annotation
 // with value of format <ip:port>
-func (r *peerEndpointLeaseReconciler) UpdateLease(serverId string, ip string, endpointPorts []corev1.EndpointPort) error {
+func (r *peerEndpointLeaseReconciler) UpdateLease(ctx context.Context, serverID string, ip string, endpointPorts []corev1.EndpointPort) error {
+	logger := klog.FromContext(ctx)
 	// reconcile endpoints only if apiserver was not shutdown
 	if r.stopReconcilingCalled.Load() {
 		return nil
@@ -235,8 +240,8 @@ func (r *peerEndpointLeaseReconciler) UpdateLease(serverId string, ip string, en
 
 	// we use the serverID as the key to avoid using the server IP, port as the key.
 	// note: this means that this lease doesn't enforce mutual exclusion of ip/port usage between apiserver.
-	key := path.Join(r.serverLeases.baseKey, serverId)
-	return r.serverLeases.storage.GuaranteedUpdate(apirequest.NewDefaultContext(), key, &corev1.Endpoints{}, true, nil, func(input kruntime.Object, respMeta storage.ResponseMeta) (kruntime.Object, *uint64, error) {
+	key := path.Join(r.serverLeases.baseKey, serverID)
+	return r.serverLeases.storage.GuaranteedUpdate(apirequest.WithDefaultNamespace(ctx), key, &corev1.Endpoints{}, true, nil, func(input kruntime.Object, respMeta storage.ResponseMeta) (kruntime.Object, *uint64, error) {
 		existing := input.(*corev1.Endpoints)
 		existing.Subsets = []corev1.EndpointSubset{
 			{
@@ -245,13 +250,13 @@ func (r *peerEndpointLeaseReconciler) UpdateLease(serverId string, ip string, en
 			},
 		}
 
-		// store this server's identity (serverId) as a label. This will be used by
+		// store this server's identity (serverID) as a label. This will be used by
 		// peers to find the IP of this server when the peer can not serve a request
 		// due to version skew.
 		if existing.Labels == nil {
 			existing.Labels = map[string]string{}
 		}
-		existing.Labels[APIServerIdentityLabel] = serverId
+		existing.Labels[APIServerIdentityLabel] = serverID
 
 		// leaseTime needs to be in seconds
 		leaseTime := uint64(r.serverLeases.leaseTime / time.Second)
@@ -262,20 +267,21 @@ func (r *peerEndpointLeaseReconciler) UpdateLease(serverId string, ip string, en
 		// changing a field.
 		existing.Generation++
 
-		klog.V(6).Infof("Resetting TTL on server IP %q listed in storage to %v", ip, leaseTime)
+		logger.V(6).Info("Refreshing peer endpoint lease TTL", "ip", ip, "ttlSeconds", leaseTime)
 		return existing, &leaseTime, nil
 	}, nil)
 }
 
 // ListLeases retrieves a list of the current server IPs from storage
-func (r *peerEndpointLeaseReconciler) ListLeases() ([]string, error) {
+func (r *peerEndpointLeaseReconciler) ListLeases(ctx context.Context) ([]string, error) {
+	logger := klog.FromContext(ctx)
 	storageOpts := storage.ListOptions{
 		ResourceVersion:      "0",
 		ResourceVersionMatch: metav1.ResourceVersionMatchNotOlderThan,
 		Predicate:            storage.Everything,
 		Recursive:            true,
 	}
-	ipInfoList, err := r.getIpInfoList(storageOpts)
+	ipInfoList, err := r.getIPInfoList(ctx, storageOpts)
 	if err != nil {
 		return nil, err
 	}
@@ -285,14 +291,15 @@ func (r *peerEndpointLeaseReconciler) ListLeases() ([]string, error) {
 			ipList = append(ipList, ip.Subsets[0].Addresses[0].IP)
 		}
 	}
-	klog.V(6).Infof("Current server IPs listed in storage are %v", ipList)
+	logger.V(6).Info("Listed peer endpoint lease IPs", "ips", ipList)
 	return ipList, nil
 }
 
 // GetLease retrieves the server IP and port for a specific server id
-func (r *peerEndpointLeaseReconciler) GetLease(serverId string) (string, error) {
+func (r *peerEndpointLeaseReconciler) GetLease(ctx context.Context, serverID string) (string, error) {
+	logger := klog.FromContext(ctx)
 	var fullAddr string
-	if serverId == "" {
+	if serverID == "" {
 		return "", fmt.Errorf("error getting endpoint for serverId: empty serverId")
 	}
 	storageOpts := storage.ListOptions{
@@ -300,13 +307,13 @@ func (r *peerEndpointLeaseReconciler) GetLease(serverId string) (string, error) 
 		Predicate:            storage.Everything,
 		Recursive:            true,
 	}
-	ipInfoList, err := r.getIpInfoList(storageOpts)
+	ipInfoList, err := r.getIPInfoList(ctx, storageOpts)
 	if err != nil {
 		return "", err
 	}
 
 	for _, ip := range ipInfoList.Items {
-		if ip.Labels[APIServerIdentityLabel] == serverId {
+		if ip.Labels[APIServerIdentityLabel] == serverID {
 			if len(ip.Subsets) > 0 {
 				var ipStr, portStr string
 				if len(ip.Subsets[0].Addresses) > 0 {
@@ -322,7 +329,7 @@ func (r *peerEndpointLeaseReconciler) GetLease(serverId string) (string, error) 
 			}
 		}
 	}
-	klog.V(6).Infof("Fetched this server IP for the specified apiserverId %v, %v", serverId, fullAddr)
+	logger.V(6).Info("Looked up peer endpoint lease", "serverID", serverID, "endpoint", fullAddr)
 	return fullAddr, nil
 }
 
@@ -334,22 +341,22 @@ func (r *peerEndpointLeaseReconciler) StopReconciling() {
 // We use the first element in endpointPorts as a part of the lease's base key
 // This is done to support out tests that simulate 2 apiservers running on the same ip but
 // different ports
-func (r *peerEndpointLeaseReconciler) RemoveLease(serverId string) error {
-	key := path.Join(r.serverLeases.baseKey, serverId)
-	return r.serverLeases.storage.Delete(apirequest.NewDefaultContext(), key, &corev1.Endpoints{}, nil, rest.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
+func (r *peerEndpointLeaseReconciler) RemoveLease(ctx context.Context, serverID string) error {
+	key := path.Join(r.serverLeases.baseKey, serverID)
+	return r.serverLeases.storage.Delete(apirequest.WithDefaultNamespace(ctx), key, &corev1.Endpoints{}, nil, rest.ValidateAllObjectFunc, nil, storage.DeleteOptions{})
 }
 
 func (r *peerEndpointLeaseReconciler) Destroy() {
 	r.serverLeases.destroyFn()
 }
 
-func (r *peerEndpointLeaseReconciler) GetEndpoint(serverId string) (string, error) {
-	return r.GetLease(serverId)
+func (r *peerEndpointLeaseReconciler) GetEndpoint(ctx context.Context, serverID string) (string, error) {
+	return r.GetLease(ctx, serverID)
 }
 
-func (r *peerEndpointLeaseReconciler) getIpInfoList(storageOpts storage.ListOptions) (*corev1.EndpointsList, error) {
+func (r *peerEndpointLeaseReconciler) getIPInfoList(ctx context.Context, storageOpts storage.ListOptions) (*corev1.EndpointsList, error) {
 	ipInfoList := &corev1.EndpointsList{}
-	if err := r.serverLeases.storage.GetList(apirequest.NewDefaultContext(), r.serverLeases.baseKey, storageOpts, ipInfoList); err != nil {
+	if err := r.serverLeases.storage.GetList(apirequest.WithDefaultNamespace(ctx), r.serverLeases.baseKey, storageOpts, ipInfoList); err != nil {
 		return nil, err
 	}
 	return ipInfoList, nil
