@@ -11930,3 +11930,33 @@ func TestPerCRDEstimatedCost(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateCustomResourceColumnJSONPathErrorPath(t *testing.T) {
+	fldPath := field.NewPath("spec", "versions").Index(0).Child("additionalPrinterColumns").Index(0)
+	testCases := []struct {
+		name         string
+		jsonPath     string
+		expectedErrs field.ErrorList
+	}{{
+		name:     "missing",
+		jsonPath: "",
+		expectedErrs: field.ErrorList{
+			field.Required(fldPath.Child("jsonPath"), ""),
+		},
+	}, {
+		name:     "invalid",
+		jsonPath: "spec.alpha",
+		expectedErrs: field.ErrorList{
+			field.Invalid(fldPath.Child("jsonPath"), "spec.alpha", ""),
+		},
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			col := &apiextensions.CustomResourceColumnDefinition{Name: "Alpha", Type: "string", JSONPath: tc.jsonPath}
+
+			matcher := field.ErrorMatcher{}.ByType().ByField()
+			matcher.Test(t, tc.expectedErrs, ValidateCustomResourceColumnDefinition(col, fldPath))
+		})
+	}
+}
