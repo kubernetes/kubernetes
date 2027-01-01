@@ -36,7 +36,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"mime"
 	"net/http"
 	"net/url"
 	"strings"
@@ -259,6 +258,8 @@ func AllValidSigningAlgorithms() []string {
 // IMPORTANT: The algorithms in this list must support at least the algorithms
 // that we support for serviceaccount tokens (pkg/serviceaccount/jwt.go AcceptableServiceAccountSignatureAlgorithms),
 // and must be kept in sync with staging/src/k8s.io/component-helpers/auth/admission/verifier.go allowedSigningAlgs.
+//
+// Also keep in sync with go-oidc supportedJOSEAlgs, which is this list plus EdDSA. validateKeySet relies on it.
 var allowedSigningAlgs = map[string]bool{
 	oidc.RS256:           true,
 	oidc.RS384:           true,
@@ -555,14 +556,14 @@ func (m *metricsRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 		return resp, fmt.Errorf("error reading JWKS response: %w", err)
 	}
 
-	// This check has been copied from https://github.com/coreos/go-oidc/blob/0fe98873951208147e6d412602432038c91cda54/oidc/jwks.go#L263-L267
-	// to validate the key set before setting the metrics to avoid recording invalid key sets.
-	var keySet jose.JSONWebKeySet
+	// Validate the key set before recording the fetch as a success. A set that
+	// contains a key go-jose does not support still authenticates, because
+	// go-oidc skips that key, so it must not be reported as a failed fetch.
 	if m.shouldRecordMetrics() {
-		if unmarshalErr := unmarshalResp(resp, body, &keySet); unmarshalErr != nil {
-			recordJWKSFetchKeySetFailure(m.jwtIssuer, m.apiServerID)
-		} else {
+		if validateKeySet(body) {
 			recordJWKSFetchKeySetSuccess(m.jwtIssuer, m.apiServerID, string(body))
+		} else {
+			recordJWKSFetchKeySetFailure(m.jwtIssuer, m.apiServerID)
 		}
 	}
 
@@ -573,19 +574,40 @@ func (m *metricsRoundTripper) RoundTrip(req *http.Request) (*http.Response, erro
 	return newResp, nil
 }
 
-// This function is copied from https://github.com/coreos/go-oidc/blob/0fe98873951208147e6d412602432038c91cda54/oidc/oidc.go#L543-L554
-// to validate the key set before setting the metrics to avoid recording invalid key sets.
-func unmarshalResp(r *http.Response, body []byte, v interface{}) error {
-	err := json.Unmarshal(body, &v)
-	if err == nil {
-		return nil
+// validateKeySet reports whether body is a key set that go-oidc can use. Like
+// go-oidc, it skips keys with an unsupported alg or key type. A set whose keys
+// are all skipped is invalid, because no token can be verified with it. An
+// empty set is valid, although it cannot verify a token either: the issuer
+// published no keys, and the fetch worked.
+// https://github.com/coreos/go-oidc/blob/v3.22.0/oidc/jwks.go#L246-L302
+func validateKeySet(body []byte) bool {
+	var set struct {
+		Keys []json.RawMessage `json:"keys"`
 	}
-	ct := r.Header.Get("Content-Type")
-	mediaType, _, parseErr := mime.ParseMediaType(ct)
-	if parseErr == nil && mediaType == "application/json" {
-		return fmt.Errorf("got Content-Type = application/json, but could not unmarshal as JSON: %w", err)
+	if err := json.Unmarshal(body, &set); err != nil {
+		return false
 	}
-	return fmt.Errorf("expected Content-Type = application/json, got %q: %w", ct, err)
+	var parsed int
+	for _, raw := range set.Keys {
+		var metadata struct {
+			Alg string `json:"alg"`
+		}
+		if err := json.Unmarshal(raw, &metadata); err != nil {
+			return false
+		}
+		if alg := metadata.Alg; alg != "" && alg != oidc.EdDSA && !allowedSigningAlgs[alg] {
+			continue
+		}
+		var key jose.JSONWebKey
+		if err := json.Unmarshal(raw, &key); err != nil {
+			if errors.Is(err, jose.ErrUnsupportedKeyType) {
+				continue
+			}
+			return false
+		}
+		parsed++
+	}
+	return len(set.Keys) == 0 || parsed > 0
 }
 
 // withMetricsRoundTripper returns a new http.RoundTripper that records metrics for JWKS fetches.
