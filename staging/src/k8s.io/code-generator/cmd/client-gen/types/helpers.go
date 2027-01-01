@@ -45,15 +45,16 @@ func ToGroupVersion(gv string) (GroupVersion, error) {
 	}
 }
 
+var majorVersionRegex = regexp.MustCompile("^[0-9]+")
+
 type sortableSliceOfVersions []string
 
 func (a sortableSliceOfVersions) Len() int      { return len(a) }
 func (a sortableSliceOfVersions) Swap(i, j int) { a[i], a[j] = a[j], a[i] }
 func (a sortableSliceOfVersions) Less(i, j int) bool {
-	vi, vj := strings.TrimLeft(a[i], "v"), strings.TrimLeft(a[j], "v")
-	major := regexp.MustCompile("^[0-9]+")
-	viMajor, vjMajor := major.FindString(vi), major.FindString(vj)
-	viRemaining, vjRemaining := strings.TrimLeft(vi, viMajor), strings.TrimLeft(vj, vjMajor)
+	vi, vj := strings.TrimPrefix(a[i], "v"), strings.TrimPrefix(a[j], "v")
+	viMajor, vjMajor := majorVersionRegex.FindString(vi), majorVersionRegex.FindString(vj)
+	viRemaining, vjRemaining := strings.TrimPrefix(vi, viMajor), strings.TrimPrefix(vj, vjMajor)
 	switch {
 	case len(viRemaining) == 0 && len(vjRemaining) == 0:
 		return viMajor < vjMajor
