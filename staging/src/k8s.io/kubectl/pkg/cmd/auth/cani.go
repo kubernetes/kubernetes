@@ -324,14 +324,17 @@ func (o *CanIOptions) resourceFor(mapper meta.RESTMapper, resourceArg string) sc
 		var err error
 		gvr, err = mapper.ResourceFor(groupResource.WithVersion(""))
 		if err != nil {
-			if !nonStandardResourceNames.Has(groupResource.String()) {
+			// A wildcard in a group, like "*.apps", is never in discovery but is valid in RBAC.
+			if groupResource.Resource != "*" && !nonStandardResourceNames.Has(groupResource.String()) {
 				if len(groupResource.Group) == 0 {
 					o.WarningPrinter.Print(fmt.Sprintf("the server doesn't have a resource type '%s'\n", groupResource.Resource))
 				} else {
 					o.WarningPrinter.Print(fmt.Sprintf("the server doesn't have a resource type '%s' in group '%s'\n", groupResource.Resource, groupResource.Group))
 				}
 			}
-			return schema.GroupVersionResource{Resource: resourceArg}
+			// Keep the group: checking "widgets.example.com" as a core resource gives the wrong answer
+			// when discovery can't find the resource, e.g. a CRD that isn't installed yet.
+			return schema.GroupVersionResource{Group: groupResource.Group, Resource: groupResource.Resource}
 		}
 	}
 
