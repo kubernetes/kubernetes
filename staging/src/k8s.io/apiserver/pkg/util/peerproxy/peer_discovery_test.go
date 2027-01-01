@@ -395,7 +395,7 @@ func newFakeReconciler() *fakeReconciler {
 	}
 }
 
-func (f *fakeReconciler) UpdateLease(serverID string, publicIP string, ports []corev1.EndpointPort) error {
+func (f *fakeReconciler) UpdateLease(ctx context.Context, serverID string, publicIP string, ports []corev1.EndpointPort) error {
 	return nil
 }
 
@@ -406,7 +406,7 @@ func (f *fakeReconciler) DeleteLease(serverID string) error {
 func (f *fakeReconciler) Destroy() {
 }
 
-func (f *fakeReconciler) GetEndpoint(serverID string) (string, error) {
+func (f *fakeReconciler) GetEndpoint(ctx context.Context, serverID string) (string, error) {
 	endpoint, ok := f.endpoints[serverID]
 	if !ok {
 		return "", fmt.Errorf("endpoint not found for serverID: %s", serverID)
@@ -414,7 +414,7 @@ func (f *fakeReconciler) GetEndpoint(serverID string) (string, error) {
 	return endpoint, nil
 }
 
-func (f *fakeReconciler) RemoveLease(serverID string) error {
+func (f *fakeReconciler) RemoveLease(ctx context.Context, serverID string) error {
 	return nil
 }
 

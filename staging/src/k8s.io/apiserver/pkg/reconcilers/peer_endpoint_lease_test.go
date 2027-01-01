@@ -17,6 +17,7 @@ limitations under the License.
 package reconcilers
 
 import (
+	"context"
 	"reflect"
 	"sort"
 	"sync"
@@ -39,6 +40,7 @@ import (
 	"k8s.io/apiserver/pkg/storage/storagebackend/factory"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
+	"k8s.io/ktesting"
 )
 
 func init() {
@@ -71,9 +73,9 @@ func NewFakePeerEndpointReconciler(t *testing.T, baseKey string, s storage.Inter
 	}}
 }
 
-func (f *peerEndpointLeaseReconciler) SetKeys(servers []serverInfo) error {
+func (f *peerEndpointLeaseReconciler) SetKeys(ctx context.Context, servers []serverInfo) error {
 	for _, server := range servers {
-		if err := f.UpdateLease(server.id, server.existingIP, server.ports); err != nil {
+		if err := f.UpdateLease(ctx, server.id, server.existingIP, server.ports); err != nil {
 			return err
 		}
 	}
@@ -144,6 +146,7 @@ func TestPeerEndpointLeaseReconciler(t *testing.T) {
 	}
 	for _, test := range tests {
 		t.Run(test.testName, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// use the same base key used by the controlplane, but add a random
 			// prefix so we can reuse the etcd instance for subtests independently.
 			baseKey := "/" + uuid.New().String() + "/peerserverleases/"
@@ -154,21 +157,21 @@ func TestPeerEndpointLeaseReconciler(t *testing.T) {
 			t.Cleanup(dFunc)
 
 			fakeReconciler := NewFakePeerEndpointReconciler(t, baseKey, s)
-			err = fakeReconciler.SetKeys(test.servers)
+			err = fakeReconciler.SetKeys(tCtx, test.servers)
 			if err != nil {
 				t.Errorf("unexpected error creating keys: %v", err)
 			}
 
 			for _, server := range test.servers {
 				if server.newIP != "" {
-					err = fakeReconciler.UpdateLease(server.id, server.newIP, server.ports)
+					err = fakeReconciler.UpdateLease(tCtx, server.id, server.newIP, server.ports)
 					if err != nil {
 						t.Errorf("unexpected error reconciling: %v", err)
 					}
 				}
 			}
 
-			leases, err := fakeReconciler.ListLeases()
+			leases, err := fakeReconciler.ListLeases(tCtx)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -180,7 +183,7 @@ func TestPeerEndpointLeaseReconciler(t *testing.T) {
 			}
 
 			for _, server := range test.servers {
-				endpoint, err := fakeReconciler.GetLease(server.id)
+				endpoint, err := fakeReconciler.GetLease(tCtx, server.id)
 				if err != nil {
 					t.Errorf("unexpected error: %v", err)
 				}
@@ -248,6 +251,7 @@ func TestPeerLeaseRemoveEndpoints(t *testing.T) {
 	}
 	for _, test := range stopTests {
 		t.Run(test.testName, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			// use the same base key used by the controlplane, but add a random
 			// prefix so we can reuse the etcd instance for subtests independently.
 			baseKey := "/" + uuid.New().String() + "/peerserverleases/"
@@ -258,7 +262,7 @@ func TestPeerLeaseRemoveEndpoints(t *testing.T) {
 			t.Cleanup(dFunc)
 
 			fakeReconciler := NewFakePeerEndpointReconciler(t, baseKey, s)
-			err = fakeReconciler.SetKeys(test.servers)
+			err = fakeReconciler.SetKeys(tCtx, test.servers)
 			if err != nil {
 				t.Errorf("unexpected error creating keys: %v", err)
 			}
@@ -267,7 +271,7 @@ func TestPeerLeaseRemoveEndpoints(t *testing.T) {
 			}
 			for _, server := range test.servers {
 				if server.removeLease {
-					err = fakeReconciler.RemoveLease(server.id)
+					err = fakeReconciler.RemoveLease(tCtx, server.id)
 					// if the ip is not on the endpoints, it must return an storage error and stop reconciling
 					if err != nil {
 						t.Errorf("unexpected error reconciling: %v", err)
@@ -275,7 +279,7 @@ func TestPeerLeaseRemoveEndpoints(t *testing.T) {
 				}
 			}
 
-			leases, err := fakeReconciler.ListLeases()
+			leases, err := fakeReconciler.ListLeases(tCtx)
 			if err != nil {
 				t.Errorf("unexpected error: %v", err)
 			}
@@ -298,11 +302,11 @@ type blockingPeerEndpointLeaseReconciler struct {
 	destroyed           atomic.Bool
 }
 
-func (r *blockingPeerEndpointLeaseReconciler) GetEndpoint(serverID string) (string, error) {
+func (r *blockingPeerEndpointLeaseReconciler) GetEndpoint(ctx context.Context, serverID string) (string, error) {
 	return "", nil
 }
 
-func (r *blockingPeerEndpointLeaseReconciler) UpdateLease(serverID string, ip string, endpointPorts []corev1.EndpointPort) error {
+func (r *blockingPeerEndpointLeaseReconciler) UpdateLease(ctx context.Context, serverID string, ip string, endpointPorts []corev1.EndpointPort) error {
 	r.updateInFlight.Store(true)
 	defer r.updateInFlight.Store(false)
 	close(r.updating)
@@ -310,7 +314,7 @@ func (r *blockingPeerEndpointLeaseReconciler) UpdateLease(serverID string, ip st
 	return nil
 }
 
-func (r *blockingPeerEndpointLeaseReconciler) RemoveLease(serverID string) error {
+func (r *blockingPeerEndpointLeaseReconciler) RemoveLease(ctx context.Context, serverID string) error {
 	r.removedDuringUpdate.Store(r.updateInFlight.Load())
 	close(r.removed)
 	<-r.release
@@ -324,6 +328,7 @@ func (r *blockingPeerEndpointLeaseReconciler) Destroy() {
 func (r *blockingPeerEndpointLeaseReconciler) StopReconciling() {}
 
 func TestPeerEndpointLeaseControllerStopDoesNotBlockOnUpdateInFlight(t *testing.T) {
+	tCtx := ktesting.Init(t)
 	reconciler := &blockingPeerEndpointLeaseReconciler{
 		updating: make(chan struct{}),
 		release:  make(chan struct{}),
@@ -334,7 +339,7 @@ func TestPeerEndpointLeaseControllerStopDoesNotBlockOnUpdateInFlight(t *testing.
 
 	c := New("server-1", "1.2.3.4:6443", reconciler, 10*time.Millisecond, nil)
 	updated := make(chan error, 1)
-	go func() { updated <- c.UpdatePeerEndpointLeases() }()
+	go func() { updated <- c.UpdatePeerEndpointLeases(tCtx) }()
 
 	select {
 	case <-reconciler.updating:

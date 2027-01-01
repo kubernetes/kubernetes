@@ -41,6 +41,7 @@ import (
 	"k8s.io/client-go/transport"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/testutil"
+	"k8s.io/ktesting"
 
 	apidiscoveryv2 "k8s.io/api/apidiscovery/v2"
 	corev1 "k8s.io/api/core/v1"
@@ -195,6 +196,7 @@ func TestPeerProxy(t *testing.T) {
 	metrics.Register()
 	for _, tt := range testCases {
 		t.Run(tt.desc, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
 			defer metrics.Reset()
 			lastHandler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				w.Write([]byte("OK"))
@@ -212,7 +214,7 @@ func TestPeerProxy(t *testing.T) {
 				featuregatetesting.SetFeatureGateDuringTest(t, utilfeature.DefaultFeatureGate, features.APIServerIdentity, true)
 
 				for _, s := range tt.reconcilerConfig.servers {
-					err := fakeReconciler.UpdateLease(s.serverID,
+					err := fakeReconciler.UpdateLease(tCtx, s.serverID,
 						s.publicIP,
 						[]corev1.EndpointPort{{Name: "foo",
 							Port: 8080, Protocol: "TCP"}})

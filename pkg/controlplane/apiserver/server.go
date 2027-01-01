@@ -198,7 +198,7 @@ func (c completedConfig) New(name string, delegationTarget genericapiserver.Dele
 			client)
 		s.GenericAPIServer.AddPostStartHookOrDie("peer-endpoint-reconciler-controller",
 			func(hookContext genericapiserver.PostStartHookContext) error {
-				peerEndpointCtrl.Start(hookContext.Done())
+				peerEndpointCtrl.Start(hookContext)
 				return nil
 			})
 		s.GenericAPIServer.AddPreShutdownHookOrDie("peer-endpoint-reconciler-controller",
