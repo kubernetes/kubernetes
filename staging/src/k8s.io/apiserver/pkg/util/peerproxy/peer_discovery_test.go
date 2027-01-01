@@ -399,10 +399,6 @@ func (f *fakeReconciler) UpdateLease(ctx context.Context, serverID string, publi
 	return nil
 }
 
-func (f *fakeReconciler) DeleteLease(serverID string) error {
-	return nil
-}
-
 func (f *fakeReconciler) Destroy() {
 }
 
