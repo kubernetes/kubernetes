@@ -55,6 +55,15 @@ func TestRunAccessCheck(t *testing.T) {
 			},
 		},
 		{
+			name:    "wildcard resource in a group",
+			o:       &CanIOptions{},
+			args:    []string{"get", "*.apps"},
+			allowed: true,
+			expectedBodyStrings: []string{
+				`{"resourceAttributes":{"namespace":"test","verb":"get","group":"apps","resource":"*"}}`,
+			},
+		},
+		{
 			name:    "simple success",
 			o:       &CanIOptions{},
 			args:    []string{"get", "deployments.extensions/foo"},
@@ -274,6 +283,25 @@ func TestRunResourceFor(t *testing.T) {
 			resourceArg: "users",
 			expectGVR: schema.GroupVersionResource{
 				Resource: "users",
+			},
+		},
+		{
+			name:        "undiscovered resources keep their group",
+			o:           &CanIOptions{},
+			resourceArg: "Widgets.Example.com",
+			expectGVR: schema.GroupVersionResource{
+				Group:    "example.com",
+				Resource: "widgets",
+			},
+			expectedErrOut: "Warning: the server doesn't have a resource type 'widgets' in group 'example.com'\n\n",
+		},
+		{
+			name:        "wildcard resource in a group",
+			o:           &CanIOptions{},
+			resourceArg: "*.apps",
+			expectGVR: schema.GroupVersionResource{
+				Group:    "apps",
+				Resource: "*",
 			},
 		},
 		{
