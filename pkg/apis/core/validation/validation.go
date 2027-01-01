@@ -9913,7 +9913,7 @@ func validateNodeInclusionPolicy(fldPath *field.Path, policy *core.NodeInclusion
 	}
 
 	if !supportedPodTopologySpreadNodePolicies.Has(*policy) {
-		return field.NotSupported(fldPath, policy, sets.List(supportedPodTopologySpreadNodePolicies))
+		return field.NotSupported(fldPath, policy, sets.List(supportedPodTopologySpreadNodePolicies)).MarkCoveredByDeclarative()
 	}
 	return nil
 }

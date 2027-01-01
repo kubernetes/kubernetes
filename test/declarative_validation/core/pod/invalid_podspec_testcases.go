@@ -59,6 +59,27 @@ func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
 			},
 		},
 		{
+			ID: "topologySpreadConstraints_unsupported_node_policies",
+			Tweaks: []podtest.Tweak{podtest.SetTopologySpreadConstraints(
+				core.TopologySpreadConstraint{
+					MaxSkew:            1,
+					TopologyKey:        "zone",
+					WhenUnsatisfiable:  core.DoNotSchedule,
+					NodeAffinityPolicy: new(core.NodeInclusionPolicy("Unknown")),
+				},
+				core.TopologySpreadConstraint{
+					MaxSkew:           1,
+					TopologyKey:       "rack",
+					WhenUnsatisfiable: core.ScheduleAnyway,
+					NodeTaintsPolicy:  new(core.NodeInclusionPolicy("")),
+				},
+			)},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("topologySpreadConstraints").Index(0).Child("nodeAffinityPolicy"), "Unknown", []string{"Honor", "Ignore"}).MarkAlpha(),
+				field.NotSupported(fldPath.Child("topologySpreadConstraints").Index(1).Child("nodeTaintsPolicy"), "", []string{"Honor", "Ignore"}).MarkAlpha(),
+			},
+		},
+		{
 			ID:     "podNetwork_unsupported_value",
 			Tweaks: []podtest.Tweak{podtest.SetPodNetwork(core.PodNetwork("Bridge"))},
 			ExpectedErrs: field.ErrorList{

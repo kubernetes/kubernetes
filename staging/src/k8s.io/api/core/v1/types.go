@@ -4764,6 +4764,7 @@ type PodSpec struct {
 	// domains. Scheduler will schedule pods in a way which abides by the constraints.
 	// All topologySpreadConstraints are ANDed.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	// +patchMergeKey=topologyKey
 	// +patchStrategy=merge
 	// +listType=map
@@ -5109,7 +5110,7 @@ const (
 
 // NodeInclusionPolicy defines the type of node inclusion policy
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.39")=+k8s:enum
 type NodeInclusionPolicy string
 
 const (
@@ -5211,6 +5212,7 @@ type TopologySpreadConstraint struct {
 	//
 	// If this value is nil, the behavior is equivalent to the Honor policy.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	NodeAffinityPolicy *NodeInclusionPolicy `json:"nodeAffinityPolicy,omitempty" protobuf:"bytes,6,opt,name=nodeAffinityPolicy"`
 	// nodeTaintsPolicy indicates how we will treat node taints when calculating
 	// pod topology spread skew. Options are:
@@ -5220,6 +5222,7 @@ type TopologySpreadConstraint struct {
 	//
 	// If this value is nil, the behavior is equivalent to the Ignore policy.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	NodeTaintsPolicy *NodeInclusionPolicy `json:"nodeTaintsPolicy,omitempty" protobuf:"bytes,7,opt,name=nodeTaintsPolicy"`
 	// matchLabelKeys is a set of pod label keys to select the pods over which
 	// spreading will be calculated. The keys are used to lookup values from the

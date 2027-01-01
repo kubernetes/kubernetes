@@ -77,6 +77,22 @@ func TestDeclarativeValidate(t *testing.T) {
 					field.Invalid(field.NewPath("spec", "tolerations").Index(0).Child("key"), nil, "").WithOrigin("format=k8s-label-key").MarkBeta(),
 				},
 			},
+			"topology spread with explicit and omitted node policies": {
+				input: podtest.MakePod("foo", podtest.SetTopologySpreadConstraints(
+					api.TopologySpreadConstraint{
+						MaxSkew:            1,
+						TopologyKey:        "zone",
+						WhenUnsatisfiable:  api.DoNotSchedule,
+						NodeAffinityPolicy: new(api.NodeInclusionPolicyIgnore),
+						NodeTaintsPolicy:   new(api.NodeInclusionPolicyHonor),
+					},
+					api.TopologySpreadConstraint{
+						MaxSkew:           1,
+						TopologyKey:       "rack",
+						WhenUnsatisfiable: api.ScheduleAnyway,
+					},
+				)),
+			},
 			"activeDeadlineSeconds valid": {
 				input: func() *api.Pod {
 					p := podtest.MakePod("foo")

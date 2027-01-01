@@ -175,6 +175,12 @@ func init() {
 			"spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},
+			"spec.topologySpreadConstraints[*].nodeAffinityPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
+			"spec.topologySpreadConstraints[*].nodeTaintsPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
 			"status.extraNodeAllocatableResources[*]": {
 				{ErrorType: "FieldValueDuplicate"},
 			},
