@@ -40,7 +40,7 @@ func (m *kubeGenericRuntimeManager) determineEffectiveSecurityContext(ctx contex
 	}
 	var err error
 
-	synthesized.Seccomp, err = m.getSeccompProfile(pod.Annotations, container.Name, pod.Spec.SecurityContext, container.SecurityContext, m.seccompDefault)
+	synthesized.Seccomp, err = m.getSeccompProfile(pod.Spec.SecurityContext, container.SecurityContext, m.seccompDefault)
 	if err != nil {
 		return nil, err
 	}
