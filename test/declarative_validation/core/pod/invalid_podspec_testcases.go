@@ -33,12 +33,31 @@ type PodSpecTestcase struct {
 }
 
 func InvalidPodSpecTestcases(fldPath *field.Path) []PodSpecTestcase {
+	validSupplementalGroupsPolicies := []core.SupplementalGroupsPolicy{core.SupplementalGroupsPolicyMerge, core.SupplementalGroupsPolicyStrict}
 	testcases := []PodSpecTestcase{
 		{
 			ID:     "containers_required",
 			Tweaks: []podtest.Tweak{podtest.SetContainers()},
 			ExpectedErrs: field.ErrorList{
 				field.Required(fldPath.Child("containers"), "").MarkAlpha(),
+			},
+		},
+		{
+			ID: "securityContext_supplementalGroupsPolicy_notSupported",
+			Tweaks: []podtest.Tweak{podtest.SetSecurityContext(&core.PodSecurityContext{
+				SupplementalGroupsPolicy: new(core.SupplementalGroupsPolicy("Invalid")),
+			})},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("securityContext", "supplementalGroupsPolicy"), "Invalid", validSupplementalGroupsPolicies).MarkAlpha(),
+			},
+		},
+		{
+			ID: "securityContext_supplementalGroupsPolicy_empty",
+			Tweaks: []podtest.Tweak{podtest.SetSecurityContext(&core.PodSecurityContext{
+				SupplementalGroupsPolicy: new(core.SupplementalGroupsPolicy("")),
+			})},
+			ExpectedErrs: field.ErrorList{
+				field.NotSupported(fldPath.Child("securityContext", "supplementalGroupsPolicy"), "", validSupplementalGroupsPolicies).MarkAlpha(),
 			},
 		},
 		{

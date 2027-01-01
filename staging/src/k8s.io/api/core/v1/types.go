@@ -5273,7 +5273,7 @@ const (
 // SupplementalGroupsPolicy defines how supplemental groups
 // of the first container processes are calculated.
 // +enum
-// +k8s:validation-gen-nolint
+// +k8s:alpha(since: "1.39")=+k8s:enum
 type SupplementalGroupsPolicy string
 
 const (
@@ -5363,6 +5363,7 @@ type PodSecurityContext struct {
 	// The container runtime must implement support for this feature.
 	// Note that this field cannot be set when spec.os.name is windows.
 	// +optional
+	// +k8s:alpha(since: "1.39")=+k8s:optional
 	SupplementalGroupsPolicy *SupplementalGroupsPolicy `json:"supplementalGroupsPolicy,omitempty" protobuf:"bytes,12,opt,name=supplementalGroupsPolicy"`
 	// fsGroup is a special supplemental group that applies to all containers in a pod.
 	// Some volume types allow the Kubelet to change the ownership of that volume

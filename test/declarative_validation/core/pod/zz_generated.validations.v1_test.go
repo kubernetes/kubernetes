@@ -172,6 +172,9 @@ func init() {
 			"spec.securityContext.seccompProfile.type": {
 				{ErrorType: "FieldValueRequired"},
 			},
+			"spec.securityContext.supplementalGroupsPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
 			"spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},

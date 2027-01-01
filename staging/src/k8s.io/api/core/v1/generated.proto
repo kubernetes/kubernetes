@@ -4639,6 +4639,7 @@ message PodSecurityContext {
   // The container runtime must implement support for this feature.
   // Note that this field cannot be set when spec.os.name is windows.
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
   optional string supplementalGroupsPolicy = 12;
 
   // fsGroup is a special supplemental group that applies to all containers in a pod.

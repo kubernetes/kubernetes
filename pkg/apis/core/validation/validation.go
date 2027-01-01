@@ -10445,7 +10445,7 @@ var validSupplementalGroupsPolicies = sets.New(core.SupplementalGroupsPolicyMerg
 func validateSupplementalGroupsPolicy(supplementalGroupsPolicy *core.SupplementalGroupsPolicy, fldPath *field.Path) field.ErrorList {
 	allErrors := field.ErrorList{}
 	if !validSupplementalGroupsPolicies.Has(*supplementalGroupsPolicy) {
-		allErrors = append(allErrors, field.NotSupported(fldPath, supplementalGroupsPolicy, sets.List(validSupplementalGroupsPolicies)))
+		allErrors = append(allErrors, field.NotSupported(fldPath, supplementalGroupsPolicy, sets.List(validSupplementalGroupsPolicies)).MarkCoveredByDeclarative())
 	}
 	return allErrors
 }

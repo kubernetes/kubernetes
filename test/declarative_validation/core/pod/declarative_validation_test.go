@@ -54,6 +54,16 @@ func TestDeclarativeValidate(t *testing.T) {
 			"valid": {
 				input: podtest.MakePod("foo"),
 			},
+			"supplementalGroupsPolicy Merge": {
+				input: podtest.MakePod("foo", podtest.SetSecurityContext(&api.PodSecurityContext{
+					SupplementalGroupsPolicy: new(api.SupplementalGroupsPolicyMerge),
+				})),
+			},
+			"supplementalGroupsPolicy Strict": {
+				input: podtest.MakePod("foo", podtest.SetSecurityContext(&api.PodSecurityContext{
+					SupplementalGroupsPolicy: new(api.SupplementalGroupsPolicyStrict),
+				})),
+			},
 			"valid toleration key": {
 				input: podtest.MakePod("foo", podtest.SetTolerations(
 					api.Toleration{Key: "example.com/valid-key", Operator: api.TolerationOpExists},

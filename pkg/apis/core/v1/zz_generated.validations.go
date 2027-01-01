@@ -1292,7 +1292,37 @@ func Validate_PodSecurityContext(
 	// field corev1.PodSecurityContext.RunAsGroup has no validation
 	// field corev1.PodSecurityContext.RunAsNonRoot has no validation
 	// field corev1.PodSecurityContext.SupplementalGroups has no validation
-	// field corev1.PodSecurityContext.SupplementalGroupsPolicy has no validation
+
+	{ // field corev1.PodSecurityContext.SupplementalGroupsPolicy
+		fn := func(
+			fldPath *field.Path,
+			obj, oldObj *corev1.SupplementalGroupsPolicy,
+			oldValueCorrelated bool) (errs field.ErrorList) {
+			// don't revalidate unchanged data
+			if oldValueCorrelated && op.Type == operation.Update {
+				if obj == oldObj || (obj != nil && oldObj != nil && *obj == *oldObj) {
+					return nil
+				}
+			}
+			// call field-attached validations
+			earlyReturn := false
+			if e := validate.OptionalPointer(ctx, op, fldPath, obj, oldObj).MarkAlpha().MarkShortCircuit(); len(e) != 0 {
+				earlyReturn = true
+			}
+			if earlyReturn {
+				return // do not proceed
+			}
+			// call the type's validation function
+			errs = append(errs, Validate_SupplementalGroupsPolicy(ctx, op, fldPath, obj, oldObj)...)
+			return
+		}
+		oldVal := safe.Field(oldObj,
+			func(oldObj *corev1.PodSecurityContext) *corev1.SupplementalGroupsPolicy {
+				return oldObj.SupplementalGroupsPolicy
+			})
+		errs = append(errs, fn(fldPath.Child("supplementalGroupsPolicy"), obj.SupplementalGroupsPolicy, oldVal, oldObj != nil)...)
+	}
+
 	// field corev1.PodSecurityContext.FSGroup has no validation
 	// field corev1.PodSecurityContext.Sysctls has no validation
 	// field corev1.PodSecurityContext.FSGroupChangePolicy has no validation
@@ -2682,6 +2712,21 @@ func Validate_ServiceAccount(
 	// field corev1.ServiceAccount.Secrets has no validation
 	// field corev1.ServiceAccount.ImagePullSecrets has no validation
 	// field corev1.ServiceAccount.AutomountServiceAccountToken has no validation
+	return errs
+}
+
+var symbolsForSupplementalGroupsPolicy = sets.New(corev1.SupplementalGroupsPolicyMerge, corev1.SupplementalGroupsPolicyStrict)
+
+// Validate_SupplementalGroupsPolicy validates an instance of SupplementalGroupsPolicy according
+// to declarative validation rules in the API schema.
+func Validate_SupplementalGroupsPolicy(
+	ctx context.Context, op operation.Operation, fldPath *field.Path,
+	obj, oldObj *corev1.SupplementalGroupsPolicy) (errs field.ErrorList) {
+
+	if e := validate.Enum(ctx, op, fldPath, obj, oldObj, symbolsForSupplementalGroupsPolicy, nil).MarkAlpha(); len(e) != 0 {
+		errs = append(errs, e...)
+	}
+
 	return errs
 }
 
