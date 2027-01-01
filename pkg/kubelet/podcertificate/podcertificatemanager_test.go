@@ -386,7 +386,7 @@ func TestFullFlow(t *testing.T) {
 	informerFactory.Start(ctx.Done())
 
 	// wait until the informers' watches are actually registered,
-	const expectedWatches = 3 // Pods, Nodes, PodCertificateRequests
+	const expectedWatches = 4 // Manager: Pods, Nodes, PodCertificateRequests. Signer: PodCertificateRequests.
 	if err := wait.PollUntilContextTimeout(
 		ctx,
 		100*time.Millisecond,
@@ -585,7 +585,8 @@ func TestFullFlow(t *testing.T) {
 	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
 		_, _, err := node1PodCertificateManager.GetPodCertificateCredentialBundle(ctx, workloadPod.ObjectMeta.Namespace, workloadPod.ObjectMeta.Name, string(workloadPod.ObjectMeta.UID), "certificate", 0)
 		if err != nil {
-			return false, err
+			t.Logf("Credential bundle not ready yet: %v", err)
+			return false, nil
 		}
 		return true, nil
 	})
@@ -658,7 +659,8 @@ func TestFullFlow(t *testing.T) {
 	err = wait.PollUntilContextTimeout(ctx, 1*time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
 		_, certChain, err := node1PodCertificateManager.GetPodCertificateCredentialBundle(ctx, workloadPod.ObjectMeta.Namespace, workloadPod.ObjectMeta.Name, string(workloadPod.ObjectMeta.UID), "certificate", 0)
 		if err != nil {
-			return false, err
+			t.Logf("Refreshed credential bundle not ready yet: %v", err)
+			return false, nil
 		}
 
 		if string(certChain) != gotPCR.Status.CertificateChain {
