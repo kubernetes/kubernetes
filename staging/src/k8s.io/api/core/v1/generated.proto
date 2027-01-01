@@ -4981,6 +4981,7 @@ message PodSpec {
   // domains. Scheduler will schedule pods in a way which abides by the constraints.
   // All topologySpreadConstraints are ANDed.
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
   // +patchMergeKey=topologyKey
   // +patchStrategy=merge
   // +listType=map
@@ -7319,6 +7320,7 @@ message TopologySpreadConstraint {
   //
   // If this value is nil, the behavior is equivalent to the Honor policy.
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
   optional string nodeAffinityPolicy = 6;
 
   // nodeTaintsPolicy indicates how we will treat node taints when calculating
@@ -7329,6 +7331,7 @@ message TopologySpreadConstraint {
   //
   // If this value is nil, the behavior is equivalent to the Ignore policy.
   // +optional
+  // +k8s:alpha(since: "1.39")=+k8s:optional
   optional string nodeTaintsPolicy = 7;
 
   // matchLabelKeys is a set of pod label keys to select the pods over which

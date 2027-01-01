@@ -240,6 +240,12 @@ func init() {
 			"spec.jobTemplate.spec.template.spec.tolerations[*].key": {
 				{ErrorType: "FieldValueInvalid", Origin: "format=k8s-label-key"},
 			},
+			"spec.jobTemplate.spec.template.spec.topologySpreadConstraints[*].nodeAffinityPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
+			"spec.jobTemplate.spec.template.spec.topologySpreadConstraints[*].nodeTaintsPolicy": {
+				{ErrorType: "FieldValueNotSupported"},
+			},
 			"spec.jobTemplate.spec.ttlSecondsAfterFinished": {
 				{ErrorType: "FieldValueInvalid", Origin: "minimum"},
 			},
