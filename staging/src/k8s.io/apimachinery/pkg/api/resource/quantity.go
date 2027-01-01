@@ -796,13 +796,19 @@ func (q *Quantity) AsFloat64Slow() float64 {
 	unscaledBig, scaleFromValue := removeBigIntFactors(unscaledBig, bigTen)
 	scale += widenedScale(scaleFromValue)
 
+	// Bound the base-10 magnitude using BitLen:
+	// 2^(bits-1) <= |unscaledBig| < 2^bits, and 0.3 < log10(2) < 1/3.
+	bits := widenedScale(unscaledBig.BitLen())
+	maxDecimalDigits := bits/3 + 1
+	minDecimalDigits := (bits - 1) * 3 / 10
+
 	// smaller than the smallest representable non-zero float
-	if scale < -324 {
+	if scale+maxDecimalDigits < -324 {
 		return 0.0
 	}
 
 	// outside float range limits, return +Inf/-Inf
-	if scale > 309 {
+	if scale+minDecimalDigits > 309 {
 		return math.Inf(sign)
 	}
 
