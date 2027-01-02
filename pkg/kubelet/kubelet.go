@@ -781,6 +781,7 @@ func NewMainKubelet(ctx context.Context,
 	containerLogManager, err := logs.NewContainerLogManager(
 		logger.WithName("ContainerLogManager"),
 		klet.runtimeService,
+		klet.podCache,
 		kubeDeps.OSInterface,
 		kubeCfg.ContainerLogMaxSize,
 		int(kubeCfg.ContainerLogMaxFiles),

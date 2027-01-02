@@ -31,6 +31,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/ktesting"
+	kubelettypes "k8s.io/kubelet/pkg/types"
 	"k8s.io/kubernetes/pkg/kubelet/container"
 
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
@@ -99,8 +100,8 @@ func TestRotateLogs(t *testing.T) {
 		clock:       testingclock.NewFakeClock(now),
 		mutex:       sync.Mutex{},
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "kubelet_log_rotate_manager"},
+			workqueue.DefaultTypedControllerRateLimiter[containerLogKey](),
+			workqueue.TypedRateLimitingQueueConfig[containerLogKey]{Name: "kubelet_log_rotate_manager"},
 		),
 		maxWorkers:       10,
 		monitoringPeriod: v1.Duration{Duration: 10 * time.Second},
@@ -190,6 +191,82 @@ func TestRotateLogs(t *testing.T) {
 	assert.Equal(t, testLogs[3], logs[4].Name())
 }
 
+func TestProcessContainerPodCache(t *testing.T) {
+	const id = "current"
+	const (
+		small   = "small.log"
+		large   = "large.log"
+		missing = "missing.log"
+	)
+	rotate := []string{"ListContainers", "ContainerStatus", "ReopenContainerLog"}
+	for _, tc := range []struct {
+		name       string
+		cachedID   string
+		cachedPath string
+		cacheErr   error
+		livePath   string
+		exited     bool
+		wantCalls  []string
+	}{
+		{name: "small cached log skips CRI status", cachedID: id, cachedPath: small, livePath: small, wantCalls: []string{"ListContainers"}},
+		{name: "uncached pod", livePath: large, wantCalls: rotate},
+		{name: "previous container instance", cachedID: "previous", cachedPath: small, livePath: large, wantCalls: rotate},
+		{name: "empty cached path", cachedID: id, livePath: large, wantCalls: rotate},
+		{name: "cache error", cachedID: id, cachedPath: small, cacheErr: fmt.Errorf("status unavailable"), livePath: large, wantCalls: rotate},
+		{name: "missing cached file uses current path", cachedID: id, cachedPath: missing, livePath: large, wantCalls: rotate},
+		{name: "log at threshold rechecks status", cachedID: id, cachedPath: large, livePath: large, wantCalls: rotate},
+		{name: "container exited after listing", cachedID: id, cachedPath: large, livePath: large, exited: true, wantCalls: []string{"ListContainers", "ContainerStatus"}},
+		{name: "path changed before rotation", cachedID: id, cachedPath: large, livePath: small, wantCalls: []string{"ListContainers", "ContainerStatus"}},
+		{name: "missing log reopens after status check", cachedID: id, cachedPath: missing, livePath: missing, wantCalls: rotate},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			dir := t.TempDir()
+			require.NoError(t, os.WriteFile(filepath.Join(dir, small), nil, 0600))
+			require.NoError(t, os.WriteFile(filepath.Join(dir, large), []byte("12345"), 0600))
+			cachedPath := ""
+			if tc.cachedPath != "" {
+				cachedPath = filepath.Join(dir, tc.cachedPath)
+			}
+			cache := container.NewCache()
+			if tc.cachedID != "" {
+				cache.Set("pod", &container.PodStatus{
+					ContainerStatuses: []*container.Status{{
+						ID:      container.ContainerID{ID: tc.cachedID},
+						State:   container.ContainerStateRunning,
+						LogPath: cachedPath,
+					}},
+				}, tc.cacheErr, time.Now())
+			}
+			f := critest.NewFakeRuntimeService()
+			ctr := &critest.FakeContainer{ContainerStatus: runtimeapi.ContainerStatus{
+				Id:      id,
+				Labels:  map[string]string{kubelettypes.KubernetesPodUIDLabel: "pod"},
+				State:   runtimeapi.ContainerState_CONTAINER_RUNNING,
+				LogPath: filepath.Join(dir, tc.livePath),
+			}}
+			f.SetFakeContainers([]*critest.FakeContainer{ctr})
+			manager, err := NewContainerLogManager(tCtx.Logger(), f, cache, container.RealOS{}, "5", 2, 1, v1.Duration{})
+			require.NoError(t, err)
+			c := manager.(*containerLogManager)
+			defer c.queue.ShutDown()
+			require.NoError(t, c.rotateLogs(tCtx))
+			require.Equal(t, 1, c.queue.Len())
+			if tc.exited {
+				ctr.State = runtimeapi.ContainerState_CONTAINER_EXITED
+			}
+			require.True(t, c.processContainer(tCtx, 1))
+
+			assert.Equal(t, tc.wantCalls, f.GetCalls())
+			if tc.livePath == large && !tc.exited {
+				assert.NoFileExists(t, filepath.Join(dir, large))
+			} else {
+				assert.FileExists(t, filepath.Join(dir, large))
+			}
+		})
+	}
+}
+
 func TestClean(t *testing.T) {
 	tCtx := ktesting.Init(t)
 	dir, err := os.MkdirTemp("", "test-clean")
@@ -212,8 +289,8 @@ func TestClean(t *testing.T) {
 		clock:       testingclock.NewFakeClock(now),
 		mutex:       sync.Mutex{},
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{Name: "kubelet_log_rotate_manager"},
+			workqueue.DefaultTypedControllerRateLimiter[containerLogKey](),
+			workqueue.TypedRateLimitingQueueConfig[containerLogKey]{Name: "kubelet_log_rotate_manager"},
 		),
 		maxWorkers:       10,
 		monitoringPeriod: v1.Duration{Duration: 10 * time.Second},
@@ -424,8 +501,8 @@ func TestRotateLatestLog(t *testing.T) {
 			clock:          testingclock.NewFakeClock(now),
 			mutex:          sync.Mutex{},
 			queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-				workqueue.DefaultTypedControllerRateLimiter[string](),
-				workqueue.TypedRateLimitingQueueConfig[string]{Name: "kubelet_log_rotate_manager"},
+				workqueue.DefaultTypedControllerRateLimiter[containerLogKey](),
+				workqueue.TypedRateLimitingQueueConfig[containerLogKey]{Name: "kubelet_log_rotate_manager"},
 			),
 			maxWorkers:       10,
 			monitoringPeriod: v1.Duration{Duration: 10 * time.Second},

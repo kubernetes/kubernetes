@@ -437,6 +437,8 @@ type Status struct {
 	Mounts []Mount
 	// StopSignal is used to show the container's effective stop signal in the Status
 	StopSignal *v1.Signal
+	// LogPath is the container log path reported by the runtime.
+	LogPath string
 }
 
 // ContainerUser represents user identity information

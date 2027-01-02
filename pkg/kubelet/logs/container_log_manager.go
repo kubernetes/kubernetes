@@ -32,9 +32,12 @@ import (
 
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/wait"
 	internalapi "k8s.io/cri-api/pkg/apis"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
+	crierror "k8s.io/cri-api/pkg/errors"
+	kubelettypes "k8s.io/kubelet/pkg/types"
 	kubecontainer "k8s.io/kubernetes/pkg/kubelet/container"
 	"k8s.io/utils/clock"
 )
@@ -97,19 +100,25 @@ func parseMaxSize(size string) (int64, error) {
 	return maxSize, nil
 }
 
+type containerLogKey struct {
+	podUID      types.UID
+	containerID string
+}
+
 type containerLogManager struct {
 	runtimeService   internalapi.RuntimeService
+	podCache         kubecontainer.ROCache
 	osInterface      kubecontainer.OSInterface
 	policy           LogRotatePolicy
 	clock            clock.Clock
 	mutex            sync.Mutex
-	queue            workqueue.TypedRateLimitingInterface[string]
+	queue            workqueue.TypedRateLimitingInterface[containerLogKey]
 	maxWorkers       int
 	monitoringPeriod metav1.Duration
 }
 
 // NewContainerLogManager creates a new container log manager.
-func NewContainerLogManager(logger klog.Logger, runtimeService internalapi.RuntimeService, osInterface kubecontainer.OSInterface, maxSize string, maxFiles int, maxWorkers int, monitorInterval metav1.Duration) (ContainerLogManager, error) {
+func NewContainerLogManager(logger klog.Logger, runtimeService internalapi.RuntimeService, podCache kubecontainer.ROCache, osInterface kubecontainer.OSInterface, maxSize string, maxFiles int, maxWorkers int, monitorInterval metav1.Duration) (ContainerLogManager, error) {
 	if maxFiles <= 1 {
 		return nil, fmt.Errorf("invalid MaxFiles %d, must be > 1", maxFiles)
 	}
@@ -125,6 +134,7 @@ func NewContainerLogManager(logger klog.Logger, runtimeService internalapi.Runti
 	return &containerLogManager{
 		osInterface:    osInterface,
 		runtimeService: runtimeService,
+		podCache:       podCache,
 		policy: LogRotatePolicy{
 			MaxSize:  parsedMaxSize,
 			MaxFiles: maxFiles,
@@ -133,8 +143,8 @@ func NewContainerLogManager(logger klog.Logger, runtimeService internalapi.Runti
 		mutex:      sync.Mutex{},
 		maxWorkers: maxWorkers,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.DefaultTypedControllerRateLimiter[string](),
-			workqueue.TypedRateLimitingQueueConfig[string]{
+			workqueue.DefaultTypedControllerRateLimiter[containerLogKey](),
+			workqueue.TypedRateLimitingQueueConfig[containerLogKey]{
 				Logger: &logger,
 				Name:   "kubelet_log_rotate_manager",
 			},
@@ -213,9 +223,28 @@ func (c *containerLogManager) rotateLogs(ctx context.Context) error {
 		if v := logger.V(4); v.Enabled() {
 			logger.V(4).Info("Adding new entry to the queue for processing", "id", container.GetId(), "name", container.Metadata.GetName(), "labels", container.GetLabels())
 		}
-		c.queue.Add(container.GetId())
+		c.queue.Add(containerLogKey{
+			podUID:      types.UID(container.GetLabels()[kubelettypes.KubernetesPodUIDLabel]),
+			containerID: container.GetId(),
+		})
 	}
 	return nil
+}
+
+func (c *containerLogManager) cachedLogPath(ctx context.Context, key containerLogKey) string {
+	if key.podUID == "" {
+		return ""
+	}
+	pod, err := c.podCache.Get(ctx, key.podUID)
+	if err != nil || pod == nil {
+		return ""
+	}
+	for _, status := range pod.ContainerStatuses {
+		if status.ID.ID == key.containerID && status.State == kubecontainer.ContainerStateRunning {
+			return status.LogPath
+		}
+	}
+	return ""
 }
 
 func (c *containerLogManager) processContainer(ctx context.Context, worker int) (ok bool) {
@@ -229,10 +258,22 @@ func (c *containerLogManager) processContainer(ctx context.Context, worker int) 
 	}()
 	// Always default the return to true to keep the processing of Queue ongoing
 	ok = true
-	id := key
+	id := key.containerID
 	logger := klog.FromContext(ctx)
+	// Fast path: skip the CRI status call if the log at the cached path is below the rotation threshold.
+	if path := c.cachedLogPath(ctx, key); path != "" {
+		if info, err := c.osInterface.Stat(path); err == nil && info.Size() < c.policy.MaxSize {
+			return
+		}
+	}
+
+	// Slow path: the cache can lag behind the runtime, so fetch the current
+	// container status before rotating or reopening the log.
 	resp, err := c.runtimeService.ContainerStatus(ctx, id, false)
 	if err != nil {
+		if crierror.IsNotFound(err) {
+			return
+		}
 		logger.Error(err, "Failed to get container status", "worker", worker, "containerID", id)
 		return
 	}
@@ -240,7 +281,14 @@ func (c *containerLogManager) processContainer(ctx context.Context, worker int) 
 		logger.Error(err, "Container status is nil", "worker", worker, "containerID", id)
 		return
 	}
+	if resp.GetStatus().GetState() != runtimeapi.ContainerState_CONTAINER_RUNNING {
+		return
+	}
 	path := resp.GetStatus().GetLogPath()
+	if path == "" {
+		logger.Error(nil, "Container log path is empty", "worker", worker, "containerID", id)
+		return
+	}
 	info, err := c.osInterface.Stat(path)
 
 	if err != nil {
