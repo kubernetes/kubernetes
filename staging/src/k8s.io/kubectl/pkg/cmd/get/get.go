@@ -297,7 +297,7 @@ func (o *GetOptions) Complete(f cmdutil.Factory, cmd *cobra.Command, args []stri
 // Validate checks the set of flags provided by the user.
 func (o *GetOptions) Validate() error {
 	if len(o.Raw) > 0 {
-		if o.Watch || o.WatchOnly || len(o.LabelSelector) > 0 {
+		if o.Watch || o.WatchOnly || len(o.LabelSelector) > 0 || len(o.FieldSelector) > 0 {
 			return fmt.Errorf("--raw may not be specified with other flags that filter the server request or alter the output")
 		}
 		if o.PrintFlags.OutputFormat != nil && len(*o.PrintFlags.OutputFormat) > 0 {
