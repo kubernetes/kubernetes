@@ -23,6 +23,7 @@ import (
 
 	"cel.dev/cel-go/cel"
 	"cel.dev/cel-go/checker"
+	"cel.dev/cel-go/common/ast"
 	"cel.dev/cel-go/ext"
 	"cel.dev/cel-go/interpreter"
 	"golang.org/x/sync/singleflight"
@@ -149,9 +150,10 @@ var baseOpts = []VersionedOptions{
 			ext.Sets(),
 		},
 	},
-	// IP Library
+	// IP Library (replaced by ext.Network in 1.39)
 	{
 		IntroducedVersion: version.MajorMinor(1, 30),
+		RemovedVersion:    version.MajorMinor(1, 39),
 		EnvOptions: []cel.EnvOption{
 			UnversionedLib(library.IP),
 		},
@@ -205,11 +207,19 @@ var baseOpts = []VersionedOptions{
 			library.Lists(library.ListsVersion(1)),
 		},
 	},
-	// CIDR Library v1
+	// CIDR Library v1 (replaced by ext.Network in 1.39)
 	{
 		IntroducedVersion: version.MajorMinor(1, 38),
+		RemovedVersion:    version.MajorMinor(1, 39),
 		EnvOptions: []cel.EnvOption{
 			library.CIDR(library.CIDRVersion(1)),
+		},
+	},
+	// Network Library (IP and CIDR)
+	{
+		IntroducedVersion: version.MajorMinor(1, 39),
+		EnvOptions: []cel.EnvOption{
+			ext.Network(ext.NetworkVersion(1)),
 		},
 	},
 	StrictCostOpt,
@@ -258,6 +268,22 @@ func MustBaseEnvSet(ver *version.Version) *EnvSet {
 	}
 	entry, _, _ = baseEnvsSingleflight.Do(key, func() (interface{}, error) {
 		entry := mustNewEnvSet(ver, baseOpts)
+		// StoredExpressions must remain compatible with persisted rules written before ext.Network
+		// added compile-time validation for literal ip()/cidr() arguments.
+		stored, err := entry.storedExpressions.Extend(
+			cel.ASTValidators(
+				noopASTValidator("cel.validator.network.ip"),
+				noopASTValidator("cel.validator.network.cidr"),
+			),
+		)
+		if err != nil {
+			panic(fmt.Sprintf("Default environment misconfigured: %v", err))
+		}
+		entry = &EnvSet{
+			compatibilityVersion: entry.compatibilityVersion,
+			newExpressions:       entry.newExpressions,
+			storedExpressions:    stored,
+		}
 		if cacheBaseEnvs {
 			baseEnvs.Store(key, entry)
 		}
@@ -272,7 +298,7 @@ var (
 	baseEnvsSingleflight = &singleflight.Group{}
 )
 
-// UnversionedLib wraps library initialization calls like ext.Sets() or library.IP()
+// UnversionedLib wraps library initialization calls like ext.Sets() or library.URLs()
 // to force compilation errors if the call evolves to include a varadic variable option.
 //
 // This provides automatic detection of a problem that is hard to catch in review--
@@ -288,3 +314,11 @@ var (
 func UnversionedLib(initializer func() cel.EnvOption) cel.EnvOption {
 	return initializer()
 }
+
+type noopASTValidator string
+
+func (n noopASTValidator) Name() string {
+	return string(n)
+}
+
+func (n noopASTValidator) Validate(*cel.Env, cel.ValidatorConfig, *ast.AST, *cel.Issues) {}
