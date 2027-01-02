@@ -34,6 +34,7 @@ import (
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	utilfeature "k8s.io/apiserver/pkg/util/feature"
 	"k8s.io/client-go/tools/record"
 	featuregatetesting "k8s.io/component-base/featuregate/testing"
@@ -930,4 +931,59 @@ func testRestartClosesOldConnection(tCtx ktesting.TContext) {
 	}
 
 	assert.True(t, firstConn.closed, "expected the first dbus connection to be closed after reconnect")
+}
+
+// lockTrackingDbus hands out distinct inhibit locks and records every release of a lock that is not held.
+type lockTrackingDbus struct {
+	fakeDbus
+	lastLock      systemd.InhibitLock
+	heldLocks     sets.Set[systemd.InhibitLock]
+	staleReleases []systemd.InhibitLock
+}
+
+func (f *lockTrackingDbus) InhibitShutdown() (systemd.InhibitLock, error) {
+	f.lastLock++
+	f.heldLocks.Insert(f.lastLock)
+	return f.lastLock, nil
+}
+
+func (f *lockTrackingDbus) ReleaseInhibitLock(lock systemd.InhibitLock) error {
+	if !f.heldLocks.Has(lock) {
+		f.staleReleases = append(f.staleReleases, lock)
+	}
+	f.heldLocks.Delete(lock)
+	return nil
+}
+
+func TestInhibitLockReleasedOnce(t *testing.T) {
+	for name, tc := range map[string]struct {
+		secondEvent   func(context.Context, *managerImpl) error
+		wantHeldLocks int
+	}{
+		"shutdown cancelled": {
+			secondEvent:   func(_ context.Context, m *managerImpl) error { return m.acquireInhibitLock() },
+			wantHeldLocks: 1,
+		},
+		"shutdown repeated": {
+			secondEvent:   func(ctx context.Context, m *managerImpl) error { return m.processShutdownEvent(ctx) },
+			wantHeldLocks: 0,
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			bus := &lockTrackingDbus{heldLocks: sets.New[systemd.InhibitLock]()}
+			m := &managerImpl{
+				logger:     tCtx.Logger(),
+				getPods:    func() []*v1.Pod { return nil },
+				dbusCon:    bus,
+				podManager: &podManager{logger: tCtx.Logger()},
+			}
+			require.NoError(t, m.acquireInhibitLock())
+			require.NoError(t, m.processShutdownEvent(tCtx))
+			require.NoError(t, tc.secondEvent(tCtx, m))
+
+			assert.Empty(t, bus.staleReleases, "a released inhibit lock must not be released again")
+			assert.Len(t, bus.heldLocks, tc.wantHeldLocks)
+		})
+	}
 }

@@ -269,6 +269,7 @@ func (m *managerImpl) start(ctx context.Context) (chan struct{}, error) {
 	events, err := m.dbusCon.MonitorShutdown(m.logger)
 	if err != nil {
 		releaseErr := m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
+		m.inhibitLock = 0
 		if releaseErr != nil {
 			return nil, fmt.Errorf("failed releasing inhibitLock: %v and failed monitoring shutdown: %v", releaseErr, err)
 		}
@@ -357,7 +358,12 @@ func (m *managerImpl) processShutdownEvent(ctx context.Context) error {
 	activePods := m.getPods()
 
 	defer func() {
-		m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
+		// The lock is a file descriptor. Forget it once released, so that the same number is not
+		// closed again by a later event, when it may belong to a new lock or to another file.
+		if m.inhibitLock != 0 {
+			m.dbusCon.ReleaseInhibitLock(m.inhibitLock)
+			m.inhibitLock = 0
+		}
 		m.logger.V(1).Info("Shutdown manager completed processing shutdown event, node will shutdown shortly")
 	}()
 
