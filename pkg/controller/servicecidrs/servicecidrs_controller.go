@@ -168,15 +168,20 @@ func (c *Controller) addServiceCIDR(obj interface{}) {
 	if !ok {
 		return
 	}
-	c.queue.Add(cidr.Name)
-	for _, key := range c.overlappingServiceCIDRs(cidr) {
-		c.queue.Add(key)
-	}
+	c.enqueueServiceCIDR(cidr)
 }
 
 func (c *Controller) updateServiceCIDR(oldObj, obj interface{}) {
-	key, err := cache.MetaNamespaceKeyFunc(obj)
-	if err == nil {
+	cidr, ok := obj.(*networkingapiv1.ServiceCIDR)
+	if !ok {
+		return
+	}
+	c.enqueueServiceCIDR(cidr)
+}
+
+func (c *Controller) enqueueServiceCIDR(cidr *networkingapiv1.ServiceCIDR) {
+	c.queue.Add(cidr.Name)
+	for _, key := range c.overlappingServiceCIDRs(cidr) {
 		c.queue.Add(key)
 	}
 }
