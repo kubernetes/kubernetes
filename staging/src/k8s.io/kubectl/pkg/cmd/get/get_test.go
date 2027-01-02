@@ -133,6 +133,23 @@ func TestGetUnknownSchemaObject(t *testing.T) {
 	}
 }
 
+func TestGetValidateRawWithFieldSelector(t *testing.T) {
+	streams, _, _, _ := genericiooptions.NewTestIOStreams()
+
+	o := NewGetOptions("kubectl", streams)
+	o.Raw = "/api/v1/namespaces/default/pods"
+	o.FieldSelector = "metadata.name=foo"
+	if err := o.Validate(); err == nil || !strings.Contains(err.Error(), "--raw may not be specified") {
+		t.Fatalf("expected error for --raw with --field-selector, got %v", err)
+	}
+
+	o = NewGetOptions("kubectl", streams)
+	o.Raw = "/api/v1/namespaces/default/pods"
+	if err := o.Validate(); err != nil {
+		t.Fatalf("expected no error for --raw without --field-selector, got %v", err)
+	}
+}
+
 func TestGetValidateLabelColumnsWithCustomColumns(t *testing.T) {
 	streams, _, _, _ := genericiooptions.NewTestIOStreams()
 	labelColumns := []string{"app"}
