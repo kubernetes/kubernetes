@@ -657,6 +657,46 @@ func (h *ServiceCIDRHandlerMock) ValidateServiceCIDRs(t *testing.T, expectedServ
 	}
 }
 
+func TestServiceCIDRConfigDelete(t *testing.T) {
+	serviceCIDR := &networkingv1.ServiceCIDR{
+		ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+		Spec: networkingv1.ServiceCIDRSpec{
+			CIDRs: []string{"1.1.1.0/24"},
+		},
+	}
+	tests := []struct {
+		name      string
+		deleteObj interface{}
+	}{
+		{
+			name:      "object",
+			deleteObj: serviceCIDR,
+		},
+		{
+			name: "tombstone",
+			deleteObj: cache.DeletedFinalStateUnknown{
+				Key: serviceCIDR.Name,
+				Obj: serviceCIDR,
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			_, ctx := klogtesting.NewTestContext(t)
+			sharedInformers := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), time.Minute)
+			config := NewServiceCIDRConfig(ctx, sharedInformers.Networking().V1().ServiceCIDRs(), time.Minute)
+			handler := NewServiceCIDRHandlerMock()
+			config.RegisterEventHandler(handler)
+
+			config.handleServiceCIDREvent(nil, serviceCIDR)
+			handler.ValidateServiceCIDRs(t, []string{"1.1.1.0/24"})
+
+			config.handleDeleteServiceCIDR(tt.deleteObj)
+			handler.ValidateServiceCIDRs(t, []string{})
+		})
+	}
+}
+
 func TestNewServiceCIDRsMultipleHandlersAddRemoveSetAndNotified(t *testing.T) {
 	_, ctx := klogtesting.NewTestContext(t)
 	client := fake.NewSimpleClientset()

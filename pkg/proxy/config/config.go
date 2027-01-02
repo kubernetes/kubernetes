@@ -381,9 +381,7 @@ func NewServiceCIDRConfig(ctx context.Context, serviceCIDRInformer networkingv1i
 			UpdateFunc: func(oldObj, newObj interface{}) {
 				result.handleServiceCIDREvent(oldObj, newObj)
 			},
-			DeleteFunc: func(obj interface{}) {
-				result.handleServiceCIDREvent(obj, nil)
-			},
+			DeleteFunc: result.handleDeleteServiceCIDR,
 		},
 		resyncPeriod,
 	)
@@ -406,6 +404,22 @@ func (c *ServiceCIDRConfig) Run(stopCh <-chan struct{}) {
 		return
 	}
 	c.handleServiceCIDREvent(nil, nil)
+}
+
+func (c *ServiceCIDRConfig) handleDeleteServiceCIDR(obj interface{}) {
+	serviceCIDR, ok := obj.(*networkingv1.ServiceCIDR)
+	if !ok {
+		tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+		if !ok {
+			utilruntime.HandleError(fmt.Errorf("unexpected object type: %v", obj))
+			return
+		}
+		if serviceCIDR, ok = tombstone.Obj.(*networkingv1.ServiceCIDR); !ok {
+			utilruntime.HandleError(fmt.Errorf("unexpected object type: %v", obj))
+			return
+		}
+	}
+	c.handleServiceCIDREvent(serviceCIDR, nil)
 }
 
 // handleServiceCIDREvent is a helper function to handle Add, Update and Delete
