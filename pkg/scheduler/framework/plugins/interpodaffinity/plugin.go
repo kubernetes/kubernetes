@@ -420,6 +420,14 @@ func (pl *InterPodAffinity) isSchedulableAfterNodeChange(logger klog.Logger, pod
 			return fwk.Queue, nil
 		}
 	}
+	if originalNode == nil && len(terms) == 0 && len(antiTerms) == 0 {
+		// Even without its own required affinity or anti-affinity terms, a pod can
+		// fail InterPodAffinity due to another pod's required anti-affinity.
+		// A new node may not conflict with that existing anti-affinity rule.
+		logger.V(5).Info("A node was added and it may make the pod blocked by existing pods' anti-affinity schedulable",
+			"pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
+		return fwk.Queue, nil
+	}
 	logger.V(5).Info("a node is added/updated but doesn't have any topologyKey which matches pod affinity/anti-affinity",
 		"pod", klog.KObj(pod), "node", klog.KObj(modifiedNode))
 	return fwk.QueueSkip, nil
