@@ -44,6 +44,7 @@ type Monitor interface {
 	ObserveHPAAddition()
 	ObserveHPADeletion()
 	ObserveDesiredReplicas(namespace, hpaName string, desiredReplicas int32)
+	DeleteDesiredReplicas(namespace, hpaName string)
 	ObserveHPARequeueSkips(group string, resource string)
 }
 
@@ -78,6 +79,11 @@ func (r *monitor) ObserveHPADeletion() {
 // ObserveDesiredReplicas records the desired replica count for an HPA object.
 func (r *monitor) ObserveDesiredReplicas(namespace, hpaName string, desiredReplicas int32) {
 	DesiredReplicasCount.WithLabelValues(namespace, hpaName).Set(float64(desiredReplicas))
+}
+
+// DeleteDesiredReplicas removes the desired replica count recorded for a deleted HPA object.
+func (r *monitor) DeleteDesiredReplicas(namespace, hpaName string) {
+	DesiredReplicasCount.DeleteLabelValues(namespace, hpaName)
 }
 
 func (r *monitor) ObserveHPARequeueSkips(group string, resource string) {

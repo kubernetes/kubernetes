@@ -7134,9 +7134,10 @@ func TestReconcileKeyEnsureReadyStaleCache(t *testing.T) {
 	assert.Equal(t, 1, int(after-before), "HPARequeueSkips should increment once per stale reconcile")
 }
 
-// TestDeleteHPAClearsConsistencyStore verifies deleteHPA clears the per-owner
-// consistency record, including when the informer delivers a tombstone.
-func TestDeleteHPAClearsConsistencyStore(t *testing.T) {
+// TestDeleteHPAClearsConsistencyStoreAndMetric verifies deleteHPA clears the per-owner
+// consistency record, including when the informer delivers a tombstone, and that
+// the next reconcile of the deleted HPA removes its desired replicas metric.
+func TestDeleteHPAClearsConsistencyStoreAndMetric(t *testing.T) {
 	tests := []struct {
 		name string
 		obj  interface{}
@@ -7179,12 +7180,20 @@ func TestDeleteHPAClearsConsistencyStore(t *testing.T) {
 				t.Fatal("expected consistency store to be stale before deleteHPA, got nil")
 			}
 
-			ctrl := newConsistencyTestController(t, nil, consistencyStore)
+			hpaLister := autoscalinglisters.NewHorizontalPodAutoscalerLister(cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{}))
+			ctrl := newConsistencyTestController(t, hpaLister, consistencyStore)
+			ctrl.monitor.ObserveDesiredReplicas(owner.Namespace, owner.Name, 3)
 			ctrl.deleteHPA(tt.obj)
 
 			if err := consistencyStore.EnsureReady(owner); err != nil {
 				t.Errorf("expected consistency store record to be cleared after deleteHPA, got: %v", err)
 			}
+
+			deleted, err := ctrl.reconcileKey(context.TODO(), owner.String())
+			require.NoError(t, err)
+			assert.True(t, deleted, "expected reconcileKey to report the HPA as deleted")
+			assert.False(t, monitor.DesiredReplicasCount.DeleteLabelValues(owner.Namespace, owner.Name),
+				"expected the desired replicas metric of the deleted HPA to be removed")
 		})
 	}
 }
