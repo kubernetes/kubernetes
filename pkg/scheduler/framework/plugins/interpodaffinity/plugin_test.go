@@ -635,6 +635,26 @@ func Test_isSchedulableAfterNodeChange(t *testing.T) {
 			newNode:      st.MakeNode().Name("node-a").Label("aaa", "a").Obj(),
 			expectedHint: fwk.Queue,
 		},
+		// no own affinity/anti-affinity (may be blocked by another pod's required anti-affinity)
+		{
+			name:         "add a new node with labels for pod without own affinity/anti-affinity",
+			pod:          st.MakePod().Name("p").Label("app", "batch").Obj(),
+			newNode:      st.MakeNode().Name("node-a").Label("zone", "zone1").Obj(),
+			expectedHint: fwk.Queue,
+		},
+		{
+			name:         "add a new node without labels for pod without own affinity/anti-affinity",
+			pod:          st.MakePod().Name("p").Label("app", "batch").Obj(),
+			newNode:      st.MakeNode().Name("node-a").Obj(),
+			expectedHint: fwk.Queue,
+		},
+		{
+			name:         "update node label for pod without own affinity/anti-affinity",
+			pod:          st.MakePod().Name("p").Label("app", "batch").Obj(),
+			oldNode:      st.MakeNode().Name("node-a").Label("aaa", "a").Obj(),
+			newNode:      st.MakeNode().Name("node-a").Label("aaa", "b").Obj(),
+			expectedHint: fwk.QueueSkip,
+		},
 	}
 	for _, tc := range testcases {
 		t.Run(tc.name, func(t *testing.T) {

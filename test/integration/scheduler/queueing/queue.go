@@ -798,6 +798,25 @@ var CoreResourceEnqueueTestCases = []*CoreResourceEnqueueTestCase{
 		WantRequeuedPods: sets.New("pod2", "pod3"),
 	},
 	{
+		Name:          "Pod rejected by another pod's anti-affinity is requeued when a node is added",
+		EnablePlugins: []string{names.InterPodAffinity},
+		InitialNodes:  []*v1.Node{st.MakeNode().Name("fake-node1").Label("node", "fake-node1").Obj()},
+		InitialPods: []*v1.Pod{
+			st.MakePod().Name("pod1").PodAntiAffinityExists("anti1", "node", st.PodAntiAffinityWithRequiredReq).Container("image").Node("fake-node1").Obj(),
+		},
+		Pods: []*v1.Pod{
+			// pod2 has no affinity/anti-affinity of its own and is blocked only by pod1's required anti-affinity.
+			st.MakePod().Name("pod2").Label("anti1", "anti1").Container("image").Obj(),
+		},
+		TriggerFn: func(testCtx *schedulerutils.TestContext) (map[fwk.ClusterEvent]uint64, error) {
+			if _, err := testCtx.Client().CoreV1().Nodes().Create(testCtx, st.MakeNode().Name("fake-node2").Label("node", "fake-node2").Obj(), metav1.CreateOptions{}); err != nil {
+				return nil, fmt.Errorf("failed to create fake-node2: %w", err)
+			}
+			return map[fwk.ClusterEvent]uint64{{Resource: fwk.Node, ActionType: fwk.Add}: 1}, nil
+		},
+		WantRequeuedPods: sets.New("pod2"),
+	},
+	{
 		Name:          "Pod rejected with hostport by the NodePorts plugin is requeued when pod with common hostport is deleted",
 		EnablePlugins: []string{names.NodePorts},
 		InitialNodes:  []*v1.Node{st.MakeNode().Name("fake-node").Label("node", "fake-node").Obj()},
