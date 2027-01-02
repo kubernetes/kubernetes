@@ -585,6 +585,8 @@ func (a *HorizontalController) reconcileKey(ctx context.Context, key string) (de
 		delete(a.scaleDownEvents, key)
 		a.scaleDownEventsLock.Unlock()
 
+		a.monitor.DeleteDesiredReplicas(namespace, name)
+
 		return true, nil
 	}
 	if err != nil {
