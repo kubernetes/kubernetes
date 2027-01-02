@@ -50,10 +50,8 @@ func TestGetSeccompProfile(t *testing.T) {
 
 	tests := []struct {
 		description     string
-		annotation      map[string]string
 		podSc           *v1.PodSecurityContext
 		containerSc     *v1.SecurityContext
-		containerName   string
 		expectedProfile *runtimeapi.SecurityProfile
 		expectedError   string
 	}{
@@ -114,10 +112,9 @@ func TestGetSeccompProfile(t *testing.T) {
 			expectedProfile: runtimeDefaultProfile,
 		},
 		{
-			description:   "prioritise container field over pod field",
-			podSc:         &v1.PodSecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: ptr.To("field-pod-profile.json")}},
-			containerSc:   &v1.SecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: ptr.To("field-cont-profile.json")}},
-			containerName: "container1",
+			description: "prioritise container field over pod field",
+			podSc:       &v1.PodSecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: new("field-pod-profile.json")}},
+			containerSc: &v1.SecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: new("field-cont-profile.json")}},
 			expectedProfile: &runtimeapi.SecurityProfile{
 				ProfileType:  runtimeapi.SecurityProfile_Localhost,
 				LocalhostRef: seccompLocalhostRef("field-cont-profile.json"),
@@ -146,7 +143,7 @@ func TestGetSeccompProfile(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		seccompProfile, err := m.getSeccompProfile(test.annotation, test.containerName, test.podSc, test.containerSc, false)
+		seccompProfile, err := m.getSeccompProfile(test.podSc, test.containerSc, false)
 		if test.expectedError != "" {
 			assert.EqualError(t, err, test.expectedError, "TestCase[%d]: %s", i, test.description)
 		} else {
@@ -171,10 +168,8 @@ func TestGetSeccompProfileDefaultSeccomp(t *testing.T) {
 
 	tests := []struct {
 		description     string
-		annotation      map[string]string
 		podSc           *v1.PodSecurityContext
 		containerSc     *v1.SecurityContext
-		containerName   string
 		expectedProfile *runtimeapi.SecurityProfile
 		expectedError   string
 	}{
@@ -235,10 +230,9 @@ func TestGetSeccompProfileDefaultSeccomp(t *testing.T) {
 			expectedProfile: runtimeDefaultProfile,
 		},
 		{
-			description:   "prioritise container field over pod field",
-			podSc:         &v1.PodSecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: ptr.To("field-pod-profile.json")}},
-			containerSc:   &v1.SecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: ptr.To("field-cont-profile.json")}},
-			containerName: "container1",
+			description: "prioritise container field over pod field",
+			podSc:       &v1.PodSecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: new("field-pod-profile.json")}},
+			containerSc: &v1.SecurityContext{SeccompProfile: &v1.SeccompProfile{Type: v1.SeccompProfileTypeLocalhost, LocalhostProfile: new("field-cont-profile.json")}},
 			expectedProfile: &runtimeapi.SecurityProfile{
 				ProfileType:  runtimeapi.SecurityProfile_Localhost,
 				LocalhostRef: seccompLocalhostRef("field-cont-profile.json"),
@@ -267,7 +261,7 @@ func TestGetSeccompProfileDefaultSeccomp(t *testing.T) {
 	}
 
 	for i, test := range tests {
-		seccompProfile, err := m.getSeccompProfile(test.annotation, test.containerName, test.podSc, test.containerSc, true)
+		seccompProfile, err := m.getSeccompProfile(test.podSc, test.containerSc, true)
 		if test.expectedError != "" {
 			assert.EqualError(t, err, test.expectedError, "TestCase[%d]: %s", i, test.description)
 		} else {
