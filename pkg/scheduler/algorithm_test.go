@@ -1332,6 +1332,25 @@ func (p *rankNodesTestPlugin) Score(ctx context.Context, state fwk.CycleState, p
 
 func (p *rankNodesTestPlugin) ScoreExtensions() fwk.ScoreExtensions { return nil }
 
+func BenchmarkOrderedNodeFiltering(b *testing.B) {
+	for _, numNodes := range []int{100, 1000, 5000} {
+		b.Run(fmt.Sprintf("nodes=%d", numNodes), func(b *testing.B) {
+			getNode := func(int) framework.NodeWithRank { return framework.NodeWithRank{} }
+			cancel := func(error) {}
+			b.ReportAllocs()
+			for b.Loop() {
+				c := newNodeFilterCoordinator(cancel, getNode, numNodes, 100, true, true, nil)
+				// Complete pairs out of order to exercise buffering until the first 100 nodes fit.
+				for i := 0; i < 100; i += 2 {
+					c.recordResult(i+1, getNode(i+1), nil)
+					c.recordResult(i, getNode(i), nil)
+				}
+				c.releaseResults()
+			}
+		})
+	}
+}
+
 func TestSchedulePodWithRankNodes(t *testing.T) {
 	allNodes := []*v1.Node{
 		st.MakeNode().Name("node1").Obj(),
