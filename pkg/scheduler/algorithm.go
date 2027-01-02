@@ -525,6 +525,8 @@ func (a *SchedulingAlgorithm) findNodesThatPassFilters(
 	// Stops searching for more nodes once the configured number of feasible nodes
 	// are found or once higher-rank nodes are reached after finding a feasible lower-rank node.
 	schedFramework.Parallelizer().Until(ctx, numAllNodes, checkNode, metrics.Filter)
+	// Until has joined all workers, including when filtering stopped early.
+	coordinator.releaseResults()
 	if err := errCh.Receive(); err != nil {
 		statusCode = fwk.Error
 		return coordinator.feasibleNodes, err
@@ -535,6 +537,12 @@ func (a *SchedulingAlgorithm) findNodesThatPassFilters(
 type nodeFilterResult struct {
 	done   bool
 	status *fwk.Status
+}
+
+// Only ordered filtering buffers out-of-order results. The feasible nodes
+// returned to the caller have a separate backing array.
+var nodeFilterResultsPool = sync.Pool{
+	New: func() any { return new([]nodeFilterResult) },
 }
 
 // nodeFilterCoordinator coordinates parallel node filtering.
@@ -555,7 +563,7 @@ type nodeFilterCoordinator struct {
 
 	lock          sync.Mutex
 	committedIdx  int
-	results       []nodeFilterResult
+	results       *[]nodeFilterResult
 	feasibleNodes []framework.NodeWithRank
 	diagnosis     *framework.Diagnosis
 }
@@ -569,9 +577,14 @@ func newNodeFilterCoordinator(
 	stopOnHigherRank bool,
 	diagnosis *framework.Diagnosis,
 ) *nodeFilterCoordinator {
-	var results []nodeFilterResult
+	var results *[]nodeFilterResult
 	if ordered {
-		results = make([]nodeFilterResult, numAllNodes)
+		results = nodeFilterResultsPool.Get().(*[]nodeFilterResult)
+		if cap(*results) < numAllNodes {
+			*results = make([]nodeFilterResult, numAllNodes)
+		} else {
+			*results = (*results)[:numAllNodes]
+		}
 	}
 	c := &nodeFilterCoordinator{
 		cancel:           cancel,
@@ -586,6 +599,15 @@ func newNodeFilterCoordinator(
 	}
 	c.minFeasibleRank.Store(math.MaxInt64)
 	return c
+}
+
+func (c *nodeFilterCoordinator) releaseResults() {
+	if c.results != nil {
+		// Drop status references and reset completion flags for the next cycle.
+		clear(*c.results)
+		nodeFilterResultsPool.Put(c.results)
+		c.results = nil
+	}
 }
 
 func (c *nodeFilterCoordinator) nextNode(i int) (int, framework.NodeWithRank, bool) {
@@ -615,7 +637,7 @@ func (c *nodeFilterCoordinator) recordResult(i int, rankedNode framework.NodeWit
 	if c.stopOnHigherRank && status.IsSuccess() && int64(rankedNode.Rank) < c.minFeasibleRank.Load() {
 		c.minFeasibleRank.Store(int64(rankedNode.Rank))
 	}
-	c.results[i] = nodeFilterResult{done: true, status: status}
+	(*c.results)[i] = nodeFilterResult{done: true, status: status}
 	c.commitReadyLocked()
 }
 
@@ -626,7 +648,7 @@ func (c *nodeFilterCoordinator) commitReadyLocked() {
 			c.cancel(errors.New("findNodesThatPassFilters has found feasible nodes of lower rank"))
 			return
 		}
-		res := c.results[c.committedIdx]
+		res := (*c.results)[c.committedIdx]
 		if !res.done {
 			return
 		}
