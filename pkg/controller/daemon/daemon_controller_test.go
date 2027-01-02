@@ -1826,6 +1826,74 @@ func TestDaemonKillFailedPodsBackoff(t *testing.T) {
 	}
 }
 
+// With surge, a failed pod of the current revision must also wait for the backoff before it is replaced.
+func TestSurgeWaitsForFailedPodsBackoff(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ds := newDaemonSet("foo")
+	ds.Spec.UpdateStrategy = newUpdateSurge(intstr.FromInt32(1))
+	manager, podControl, _, err := newTestController(ctx, ds)
+	if err != nil {
+		t.Fatalf("error creating DaemonSets controller: %v", err)
+	}
+	if err := manager.dsStore.Add(ds); err != nil {
+		t.Fatal(err)
+	}
+	addNodes(manager.nodeStore, 0, 1, nil)
+	addFailedPods(manager.podStore, "node-0", simpleDaemonSetLabel, ds, 2)
+	// The fake pod control only deletes the pods it knows.
+	for _, obj := range manager.podStore.List() {
+		podControl.podIDMap[obj.(*v1.Pod).Name] = obj.(*v1.Pod)
+	}
+	expectPods := func(want int) {
+		t.Helper()
+		if got := len(manager.podStore.List()); got != want {
+			t.Fatalf("expected %d pods, got %d", want, got)
+		}
+	}
+
+	// One failed pod is deleted and replaced, the other one waits for the backoff.
+	expectSyncDaemonSets(t, manager, ds, podControl, 1, 1, 1)
+	expectPods(2)
+	clearExpectations(t, manager, ds, podControl)
+
+	// The replacement fails too.
+	for _, obj := range manager.podStore.List() {
+		obj.(*v1.Pod).Spec.NodeName = "node-0"
+		obj.(*v1.Pod).Status.Phase = v1.PodFailed
+	}
+	resetCounters(manager)
+	expectSyncDaemonSets(t, manager, ds, podControl, 0, 0, 0)
+
+	// Deleting a succeeded pod does not end the wait.
+	succeededPod := newPod("node-0-", "node-0", simpleDaemonSetLabel, ds)
+	succeededPod.Status.Phase = v1.PodSucceeded
+	if err := manager.podStore.Add(succeededPod); err != nil {
+		t.Fatal(err)
+	}
+	podControl.podIDMap[succeededPod.Name] = succeededPod
+	expectSyncDaemonSets(t, manager, ds, podControl, 0, 1, 1)
+	expectPods(2)
+	clearExpectations(t, manager, ds, podControl)
+	resetCounters(manager)
+
+	manager.failedPodsBackoff.Clock.Sleep(manager.failedPodsBackoff.Get(failedPodsBackoffKey(ds, "node-0")))
+	expectSyncDaemonSets(t, manager, ds, podControl, 1, 1, 1)
+	expectPods(2)
+	clearExpectations(t, manager, ds, podControl)
+
+	// The failed pods of the old revision do not hold back a new template.
+	for _, obj := range manager.podStore.List() {
+		obj.(*v1.Pod).Spec.NodeName = "node-0"
+		obj.(*v1.Pod).Status.Phase = v1.PodFailed
+	}
+	ds.Spec.Template.Spec.Containers[0].Image = "foo2/bar2"
+	if err := manager.dsStore.Update(ds); err != nil {
+		t.Fatal(err)
+	}
+	resetCounters(manager)
+	expectSyncDaemonSets(t, manager, ds, podControl, 1, 0, 0)
+}
+
 // Daemonset should not remove a running pod from a node if the pod doesn't
 // tolerate the nodes NoSchedule taint
 func TestNoScheduleTaintedDoesntEvicitRunningIntolerantPod(t *testing.T) {

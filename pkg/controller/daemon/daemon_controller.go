@@ -867,6 +867,8 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 		// If a daemon pod failed, delete it
 		// If there's non-daemon pods left on this node, we will create it in the next sync loop
 		var daemonPodsRunning []*v1.Pod
+		newPodInBackoff := false
+		deletesFailedPod := false
 		for _, pod := range daemonPods {
 			if pod.DeletionTimestamp != nil {
 				continue
@@ -883,10 +885,14 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 					logger.V(4).Info("Deleting failed pod on node has been limited by backoff",
 						"pod", klog.KObj(pod), "node", klog.KObj(node), "currentDelay", delay)
 					dsc.enqueueDaemonSetAfter(ds, delay)
+					if pod.Labels[apps.ControllerRevisionHashLabelKey] == hash {
+						newPodInBackoff = true
+					}
 					continue
 				}
 
 				dsc.failedPodsBackoff.Next(backoffKey, now)
+				deletesFailedPod = true
 
 				msg := fmt.Sprintf("Found failed daemon pod %s/%s on node %s, will try to kill it", pod.Namespace, pod.Name, node.Name)
 				logger.V(2).Info("Found failed daemon pod on node, will try to kill it", "pod", klog.KObj(pod), "node", klog.KObj(node))
@@ -920,7 +926,9 @@ func (dsc *DaemonSetsController) podsShouldBeOnNode(
 
 		if len(daemonPodsRunning) <= 1 {
 			// // There are no excess pods to be pruned
-			if len(daemonPodsRunning) == 0 && shouldRun {
+			// If a pod of the current revision failed, the next one has to wait for the backoff too.
+			waitForBackoff := newPodInBackoff && !deletesFailedPod
+			if len(daemonPodsRunning) == 0 && shouldRun && !waitForBackoff {
 				// We are surging so we need to have at least one non-deleted pod on the node
 				nodesNeedingDaemonPods = append(nodesNeedingDaemonPods, node.Name)
 			}
