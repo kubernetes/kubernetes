@@ -182,7 +182,6 @@ func newController(ctx context.Context, objects ...runtime.Object) (*Controller,
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](minRetryDelay, maxRetryDelay),
 			workqueue.TypedRateLimitingQueueConfig[string]{Name: "node"},
 		),
-		lastSyncedNodes: make(map[string][]*v1.Node),
 	}
 
 	informerFactory.Start(stopCh)
@@ -191,7 +190,8 @@ func newController(ctx context.Context, objects ...runtime.Object) (*Controller,
 	serviceMap := make(map[string]*cachedService)
 	services, _ := serviceInformer.Lister().List(labels.Everything())
 	for _, service := range services {
-		serviceMap[service.Name] = &cachedService{
+		key, _ := cache.MetaNamespaceKeyFunc(service)
+		serviceMap[key] = &cachedService{
 			state: service,
 		}
 	}
@@ -471,6 +471,13 @@ func TestUpdateNodesInExternalLoadBalancer(t *testing.T) {
 			defer cancel()
 			controller, cloud, _ := newController(ctx)
 			controller.nodeLister = newFakeNodeLister(nil, nodes...)
+			for _, svc := range item.services {
+				if svc == nil {
+					continue
+				}
+				key, _ := cache.MetaNamespaceKeyFunc(svc)
+				controller.cache.set(key, &cachedService{state: svc})
+			}
 			if servicesToRetry := controller.updateLoadBalancerHosts(ctx, item.services, item.workers); len(servicesToRetry) != 0 {
 				t.Errorf("for case %q, unexpected servicesToRetry: %v", item.desc, servicesToRetry)
 			}
@@ -633,7 +640,7 @@ func TestNodeChangesForStableNodeSetEnabled(t *testing.T) {
 
 			for _, svc := range services {
 				key, _ := cache.MetaNamespaceKeyFunc(svc)
-				controller.lastSyncedNodes[key] = tc.initialState
+				controller.cache.set(key, &cachedService{state: svc, lastSyncedNodes: tc.initialState})
 			}
 
 			for _, state := range tc.stateChanges {
@@ -679,6 +686,10 @@ func TestNodeChangesInExternalLoadBalancer(t *testing.T) {
 	}
 
 	controller, cloud, _ := newController(ctx)
+	for _, svc := range services {
+		key, _ := cache.MetaNamespaceKeyFunc(svc)
+		controller.cache.set(key, &cachedService{state: svc})
+	}
 	for _, tc := range []struct {
 		desc                  string
 		nodes                 []*v1.Node
@@ -853,7 +864,7 @@ func TestNodesNotEqual(t *testing.T) {
 
 			for _, svc := range services {
 				key, _ := cache.MetaNamespaceKeyFunc(svc)
-				controller.lastSyncedNodes[key] = tc.lastSyncNodes
+				controller.cache.set(key, &cachedService{state: svc, lastSyncedNodes: tc.lastSyncNodes})
 			}
 
 			controller.updateLoadBalancerHosts(ctx, services, 5)
@@ -1177,6 +1188,106 @@ func TestProcessServiceDeletion(t *testing.T) {
 		}
 	}
 
+}
+
+func TestLastSyncedNodesRemovedOnServiceDeletion(t *testing.T) {
+	processCreateOrUpdate := func(ctx context.Context, c *Controller, svc *v1.Service, key string) error {
+		return c.processServiceCreateOrUpdate(ctx, svc, key)
+	}
+	processDeletion := func(ctx context.Context, c *Controller, _ *v1.Service, key string) error {
+		return c.processServiceDeletion(ctx, key)
+	}
+	deletingService := newService("lb-service", v1.ServiceTypeLoadBalancer,
+		tweakAddFinalizers(servicehelper.LoadBalancerCleanupFinalizer),
+		tweakAddDeletionTimestamp(time.Now()))
+
+	testCases := []struct {
+		desc        string
+		service     *v1.Service
+		lbExists    bool
+		cloudErr    error
+		process     func(context.Context, *Controller, *v1.Service, string) error
+		expectErr   bool
+		expectEntry bool
+	}{{
+		desc:     "finalizer cleanup deletes the load balancer",
+		service:  deletingService,
+		lbExists: true,
+		process:  processCreateOrUpdate,
+	}, {
+		desc:     "finalizer cleanup when the load balancer was never created",
+		service:  deletingService,
+		lbExists: false,
+		process:  processCreateOrUpdate,
+	}, {
+		desc:    "service deletion deletes the load balancer",
+		service: newService("lb-service", v1.ServiceTypeLoadBalancer),
+		process: processDeletion,
+	}, {
+		desc:        "service deletion fails to delete the load balancer",
+		service:     newService("lb-service", v1.ServiceTypeLoadBalancer),
+		cloudErr:    errors.New("delete failed"),
+		process:     processDeletion,
+		expectErr:   true,
+		expectEntry: true,
+	}}
+
+	for _, tc := range testCases {
+		t.Run(tc.desc, func(t *testing.T) {
+			_, ctx := ktesting.NewTestContext(t)
+			ctx, cancel := context.WithCancel(ctx)
+			defer cancel()
+
+			svc := tc.service.DeepCopy()
+			key, _ := cache.MetaNamespaceKeyFunc(svc)
+			controller, cloud, client := newController(ctx)
+			if _, err := client.CoreV1().Services(svc.Namespace).Create(ctx, svc, metav1.CreateOptions{}); err != nil {
+				t.Fatalf("Failed to prepare service %s for testing: %v", key, err)
+			}
+			cloud.Exists = tc.lbExists
+			cloud.Err = tc.cloudErr
+
+			controller.cache.set(key, &cachedService{state: svc})
+			controller.storeLastSyncedNodes(svc, []*v1.Node{makeNode(tweakName("node1"))})
+
+			err := tc.process(ctx, controller, svc, key)
+			if gotErr := err != nil; gotErr != tc.expectErr {
+				t.Fatalf("got error %v, expect error: %v", err, tc.expectErr)
+			}
+
+			_, gotEntry := controller.getLastSyncedNodes(svc)
+			if gotEntry != tc.expectEntry {
+				t.Errorf("last synced nodes present for %s: %v, want %v", key, gotEntry, tc.expectEntry)
+			}
+		})
+	}
+}
+
+func TestNodeSyncSkipsServiceRemovedFromCache(t *testing.T) {
+	_, ctx := ktesting.NewTestContext(t)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	svc := newService("lb-service", v1.ServiceTypeLoadBalancer)
+	key, _ := cache.MetaNamespaceKeyFunc(svc)
+	controller, cloud, _ := newController(ctx)
+	node1 := makeNode(tweakName("node1"))
+	controller.nodeLister = newFakeNodeLister(nil, node1)
+	controller.cache.set(key, &cachedService{state: svc, lastSyncedNodes: []*v1.Node{node1}})
+
+	// A node sync that took its snapshot of c.cache before the deletion
+	// reaches the Service only after it has been removed.
+	if err := controller.processServiceDeletion(ctx, key); err != nil {
+		t.Fatalf("processServiceDeletion() = %v", err)
+	}
+	controller.nodeSyncService(svc)
+
+	if _, ok := controller.cache.get(key); ok {
+		t.Errorf("service %s is back in the cache after node sync", key)
+	}
+	if len(cloud.UpdateCalls) != 0 {
+		t.Errorf("expected no UpdateLoadBalancer calls for deleted service %s, got %d", key, len(cloud.UpdateCalls))
+	}
 }
 
 // Test cases:
