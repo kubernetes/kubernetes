@@ -41,6 +41,9 @@ import (
 	gwebsocket "github.com/gorilla/websocket"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	"go.opentelemetry.io/contrib/instrumentation/github.com/emicklei/go-restful/otelrestful"
+	sdktrace "go.opentelemetry.io/otel/sdk/trace"
+	"go.opentelemetry.io/otel/sdk/trace/tracetest"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/component-base/configz"
 	"k8s.io/kubelet/config/v1beta1"
@@ -428,6 +431,79 @@ func getPodName(name, namespace string) string {
 		namespace = metav1.NamespaceDefault
 	}
 	return name + "_" + namespace
+}
+
+func TestTracingFilterPropagation(t *testing.T) {
+	const (
+		traceID = "4bf92f3577b34da6a3ce929d0e0e4736"
+		spanID  = "00f067aa0ba902b7"
+	)
+	testCases := []struct {
+		name         string
+		traceparent  string
+		opts         []otelrestful.Option
+		expectSpan   bool
+		expectParent bool
+		expectLink   bool
+	}{{
+		name:       "no trace context starts a new trace",
+		expectSpan: true,
+	}, {
+		name:         "sampled trace context is continued",
+		traceparent:  "00-" + traceID + "-" + spanID + "-01",
+		expectSpan:   true,
+		expectParent: true,
+	}, {
+		name:        "sampling decision of the parent is respected",
+		traceparent: "00-" + traceID + "-" + spanID + "-00",
+	}, {
+		name:        "public endpoint links to the trace context",
+		traceparent: "00-" + traceID + "-" + spanID + "-01",
+		opts:        []otelrestful.Option{otelrestful.WithPublicEndpoint()},
+		expectSpan:  true,
+		expectLink:  true,
+	}}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			tCtx := ktesting.Init(t)
+			exporter := tracetest.NewInMemoryExporter()
+			tp := sdktrace.NewTracerProvider(
+				sdktrace.WithSampler(sdktrace.ParentBased(sdktrace.AlwaysSample())),
+				sdktrace.WithSyncer(exporter),
+			)
+			fw := newServerTest(tCtx)
+			defer fw.testHTTPServer.Close()
+			fw.serverUnderTest.InstallTracingFilter(tp, tc.opts...)
+
+			req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+			if tc.traceparent != "" {
+				req.Header.Set("traceparent", tc.traceparent)
+			}
+			resp := httptest.NewRecorder()
+			fw.serverUnderTest.ServeHTTP(resp, req)
+			require.Equal(t, http.StatusOK, resp.Code)
+
+			spans := exporter.GetSpans()
+			if !tc.expectSpan {
+				require.Empty(t, spans)
+				return
+			}
+			require.Len(t, spans, 1)
+			if tc.expectParent {
+				assert.Equal(t, traceID, spans[0].SpanContext.TraceID().String())
+				assert.Equal(t, spanID, spans[0].Parent.SpanID().String())
+			} else {
+				assert.NotEqual(t, traceID, spans[0].SpanContext.TraceID().String())
+				assert.False(t, spans[0].Parent.IsValid())
+			}
+			if tc.expectLink {
+				require.Len(t, spans[0].Links, 1)
+				assert.Equal(t, traceID, spans[0].Links[0].SpanContext.TraceID().String())
+			} else {
+				assert.Empty(t, spans[0].Links)
+			}
+		})
+	}
 }
 
 func TestServeLogs(t *testing.T) {

@@ -75,6 +75,7 @@ import (
 	metricsfeatures "k8s.io/component-base/metrics/features"
 	"k8s.io/component-base/metrics/legacyregistry"
 	"k8s.io/component-base/metrics/prometheus/slis"
+	"k8s.io/component-base/tracing"
 	zpagesfeatures "k8s.io/component-base/zpages/features"
 	runtimeapi "k8s.io/cri-api/pkg/apis/runtime/v1"
 	"k8s.io/cri-client/pkg/util"
@@ -440,7 +441,11 @@ func (s *Server) InstallAuthFilter(ctx context.Context) {
 
 // InstallTracingFilter installs OpenTelemetry tracing filter with the restful Container.
 func (s *Server) InstallTracingFilter(tp oteltrace.TracerProvider, opts ...otelrestful.Option) {
-	s.restfulCont.Filter(otelrestful.OTelFilter("kubelet", append(opts, otelrestful.WithTracerProvider(tp))...))
+	opts = append(opts,
+		otelrestful.WithTracerProvider(tp),
+		otelrestful.WithPropagators(tracing.Propagators()),
+	)
+	s.restfulCont.Filter(otelrestful.OTelFilter("kubelet", opts...))
 }
 
 func (s *Server) InstallZPages() {
