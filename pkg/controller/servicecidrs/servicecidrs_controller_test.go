@@ -877,6 +877,34 @@ func TestController_ipToCidrs(t *testing.T) {
 	}
 }
 
+func TestControllerUpdateServiceCIDREnqueuesOverlapping(t *testing.T) {
+	tCtx := ktesting.Init(t)
+	deletingServiceCIDR := deleting(makeServiceCIDR("deleting", "192.168.0.0/24", ""))
+	oldServiceCIDR := makeServiceCIDR("dualstack", "2001:db8::/64", "")
+	updatedServiceCIDR := makeServiceCIDR("dualstack", "2001:db8::/64", "192.168.0.0/24")
+	_, controller := newController(tCtx, t, []*networkingapiv1.ServiceCIDR{
+		deletingServiceCIDR,
+		updatedServiceCIDR,
+		makeServiceCIDR("unrelated", "10.0.0.0/24", ""),
+	}, nil)
+
+	controller.updateServiceCIDR(oldServiceCIDR, updatedServiceCIDR)
+
+	var got []string
+	for controller.queue.Len() > 0 {
+		key, shutdown := controller.queue.Get()
+		if shutdown {
+			t.Fatal("queue shut down unexpectedly")
+		}
+		controller.queue.Done(key)
+		got = append(got, key)
+	}
+	want := []string{"deleting", "dualstack"}
+	if diff := cmp.Diff(want, got, cmpopts.SortSlices(func(a, b string) bool { return a < b })); diff != "" {
+		t.Errorf("unexpected queued ServiceCIDRs (-want +got):\n%s", diff)
+	}
+}
+
 func TestController_cidrToCidrs(t *testing.T) {
 	tests := []struct {
 		name  string
