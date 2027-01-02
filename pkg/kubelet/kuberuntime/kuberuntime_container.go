@@ -794,6 +794,7 @@ func (m *kubeGenericRuntimeManager) toKubeContainerStatus(ctx context.Context, p
 			ID:   status.Id,
 		},
 		Name:                labeledInfo.ContainerName,
+		LogPath:             status.GetLogPath(),
 		Image:               status.Image.Image,
 		ImageID:             imageID,
 		ImageRef:            status.ImageRef,
