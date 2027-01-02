@@ -20,14 +20,12 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"math"
 	"math/big"
 	"sort"
 	"strings"
 	"time"
 
 	"golang.org/x/sync/singleflight"
-	inf "gopkg.in/inf.v0" //nolint:depguard // Legacy usage
 	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -339,23 +337,93 @@ func mergePodResourceRequirements(pod *api.Pod, defaultRequirements *api.Resourc
 	}
 }
 
-// exceedsAllowed reports whether limit is greater than request times ratio.
-// Quantity has no multiply and inf.Dec.Mul adds the two scales as an int32, so
-// the product is formed here with the scale kept in int64 and handed to Cmp.
+// exceedsAllowed reports whether |limit| is greater than |request| times ratio.
 func exceedsAllowed(limit, request, ratio resource.Quantity) bool {
-	requestDec, ratioDec := request.AsDec(), ratio.AsDec() //nolint:forbidigo,staticcheck // Legacy usage
-	scale := int64(requestDec.Scale()) + int64(ratioDec.Scale())
-	// Quantity keeps at most nano precision, so the summed scale can only fall
-	// below inf.Scale, and only for operands whose product already exceeds
-	// every representable limit.
-	if scale < math.MinInt32 {
-		return false
+	// Neg cannot negate every negative Quantity, so compare -|limit| with
+	// -|request| times ratio. Validation keeps ratio at 1 or more.
+	if limit.Sign() > 0 {
+		limit.Neg()
 	}
-	product := new(inf.Dec)
-	product.SetUnscaledBig(new(big.Int).Mul(requestDec.UnscaledBig(), ratioDec.UnscaledBig()))
-	product.SetScale(inf.Scale(scale))
-	allowed := resource.NewDecimalQuantity(*product, resource.DecimalSI) //nolint:forbidigo,staticcheck // Legacy usage
-	return limit.Cmp(*allowed) > 0
+	if request.Sign() > 0 {
+		request.Neg()
+	}
+	return limit.CmpProduct(request, ratio) < 0
+}
+
+// decimal returns q as d times ten to the e, with every digit q holds.
+func decimal(q resource.Quantity) (*big.Int, int64) {
+	digits, exponent := q.AsCanonicalBytes(nil)
+	d, _ := new(big.Int).SetString(string(digits), 10)
+	return d, int64(exponent)
+}
+
+const (
+	// ratioDecimals is the six decimals the ratio message has always shown.
+	ratioDecimals int64 = 6
+	// ratioFoldLimit bounds the decimal exponent of a ratio printed in full.
+	// Past it the message shows a mantissa and an exponent.
+	ratioFoldLimit int64 = 40
+)
+
+// ratioString formats the magnitude of limit over request with six decimals.
+// Past ratioFoldLimit the six decimals are those of the mantissa.
+func ratioString(limit, request resource.Quantity) string {
+	num, ne := decimal(limit)
+	den, de := decimal(request)
+	num.Abs(num)
+	den.Abs(den)
+	// The ratio is num/den times ten to the exp. Bring num/den into [1,10).
+	shift := int64(len(den.Text(10)) - len(num.Text(10)))
+	if shift >= 0 {
+		num = mulPow10(num, shift)
+	} else {
+		den = mulPow10(den, -shift)
+	}
+	if num.Cmp(den) < 0 {
+		num = mulPow10(num, 1)
+		shift++
+	}
+	exp := ne - de - shift
+	if exp >= -ratioFoldLimit && exp <= ratioFoldLimit {
+		return withDecimals(quoRound(num, den, exp+ratioDecimals))
+	}
+	mantissa := quoRound(num, den, ratioDecimals)
+	// Rounding can carry the mantissa to ten.
+	if len(mantissa.Text(10)) > int(ratioDecimals)+1 {
+		mantissa = mulPow10(big.NewInt(1), ratioDecimals)
+		exp++
+	}
+	return fmt.Sprintf("%se%d", withDecimals(mantissa), exp)
+}
+
+// quoRound returns num/den times ten to the n, rounded half to even, for
+// positive num and den.
+func quoRound(num, den *big.Int, n int64) *big.Int {
+	if n >= 0 {
+		num = mulPow10(num, n)
+	} else {
+		den = mulPow10(den, -n)
+	}
+	q, r := new(big.Int).QuoRem(num, den, new(big.Int))
+	if c := r.Lsh(r, 1).Cmp(den); c > 0 || (c == 0 && q.Bit(0) == 1) {
+		q.Add(q, big.NewInt(1))
+	}
+	return q
+}
+
+// withDecimals writes a non-negative x as x/10^ratioDecimals with all six decimals.
+func withDecimals(x *big.Int) string {
+	digits := x.Text(10)
+	if pad := int(ratioDecimals) + 1 - len(digits); pad > 0 {
+		digits = strings.Repeat("0", pad) + digits
+	}
+	point := len(digits) - int(ratioDecimals)
+	return digits[:point] + "." + digits[point:]
+}
+
+// mulPow10 returns a new big.Int holding x times ten to the n, for n >= 0.
+func mulPow10(x *big.Int, n int64) *big.Int {
+	return new(big.Int).Mul(x, new(big.Int).Exp(big.NewInt(10), big.NewInt(n), nil))
 }
 
 // minConstraint enforces the min constraint over the specified resource
@@ -419,8 +487,7 @@ func limitRequestRatioConstraint(limitType string, resourceName string, enforced
 	}
 
 	if exceedsAllowed(lim, req, enforced) {
-		observedRatio := lim.AsApproximateFloat64() / req.AsApproximateFloat64()
-		return fmt.Errorf("%s max limit to request ratio per %s is %s, but provided ratio is %f", resourceName, limitType, enforced.String(), observedRatio)
+		return fmt.Errorf("%s max limit to request ratio per %s is %s, but provided ratio is %s", resourceName, limitType, enforced.String(), ratioString(lim, req))
 	}
 
 	return nil

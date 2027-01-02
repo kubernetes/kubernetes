@@ -1035,6 +1035,23 @@ func (q *Quantity) CmpInt64(y int64) int {
 	return q.i.Cmp(int64Amount{value: y})
 }
 
+// CmpProduct compares the quantity with the exact product of a and b, and
+// returns -1, 0 or 1 like Cmp. CmpProduct does not modify q, a or b.
+func (q *Quantity) CmpProduct(a, b Quantity) int {
+	x, xs := q.unscaled()
+	am, as := a.unscaled()
+	bm, bs := b.unscaled()
+	return cmpScaled(x, xs, new(big.Int).Mul(am, bm), as+bs)
+}
+
+// unscaled returns q as c*10^s. c may belong to q and must not be modified.
+func (q *Quantity) unscaled() (c *big.Int, s widenedScale) {
+	if q.d.Dec != nil {
+		return q.d.Dec.UnscaledBig(), q.d.widenedScale()
+	}
+	return big.NewInt(q.i.value), q.i.widenedScale()
+}
+
 // Neg sets quantity to be the negative value of itself.
 //
 // This function is unsafe to call concurrently with method calls from other
