@@ -96,6 +96,10 @@ type Executor struct {
 	// TODO(KEP-5690): Redesign async preemption wakeup before beta to avoid calling Activate from prepareCandidateAsync.
 	needsActivation map[types.UID]*atomic.Bool
 
+	// asyncWG tracks in-flight prepareCandidateAsync goroutines so tests can wait
+	// until deferred activation and metric recording have finished.
+	asyncWG sync.WaitGroup
+
 	// PreemptPod is a function that actually preempts a specific Pod. It returns true
 	// when the API server deletes a bound victim and will emit a pod deletion event,
 	// and false when the victim was preempted only in scheduler memory or was already deleted.
@@ -281,7 +285,9 @@ func (e *Executor) prepareCandidateAsync(c fwk.PreemptionCandidate, preemptor Ex
 	}
 	e.mu.Unlock()
 
+	e.asyncWG.Add(1)
 	go func() {
+		defer e.asyncWG.Done()
 		logger := klog.FromContext(ctx)
 		startTime := time.Now()
 		result := metrics.GoroutineResultSuccess
