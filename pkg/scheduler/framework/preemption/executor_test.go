@@ -1014,6 +1014,9 @@ func TestPrepareCandidate(t *testing.T) {
 					}
 
 					executor := NewExecutor(schedFramework, feature.Features{EnableAsyncPreemption: asyncPreemptionEnabled})
+					if asyncPreemptionEnabled {
+						defer executor.asyncWG.Wait()
+					}
 
 					var preemptor ExecutorPreemptor
 					if tt.preemptorPodGroupInfo != nil {
@@ -1125,6 +1128,7 @@ func TestPrepareCandidate(t *testing.T) {
 					}); err != nil {
 						t.Fatal(lastErrMsg)
 					}
+					executor.asyncWG.Wait()
 
 					verifyPreemptionMetricsDelta(t, testRegistry, preemptor, tt.candidate, tt.expectedDisruptions, metricsBefore)
 				})
@@ -1333,6 +1337,7 @@ func TestPrepareCandidateAsyncSetsPreemptingSets(t *testing.T) {
 					if err != nil {
 						t.Errorf("Timed out waiting for preemptingSet to become empty. %v", err)
 					}
+					executor.asyncWG.Wait()
 
 					executor.mu.RLock()
 					if _, ok := executor.lastVictimsPendingPreemption[expectedPreemptorUID]; ok {
@@ -1554,6 +1559,7 @@ func TestAsyncPreemptionFailure(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Timed out waiting for async preemption to finish: %v", err)
 			}
+			executor.asyncWG.Wait()
 
 			mu.RLock()
 			defer mu.RUnlock()
@@ -2060,6 +2066,7 @@ func TestPrepareCandidateAsyncActivatesPreemptor(t *testing.T) {
 					t.Fatalf("Timed out waiting for async preemption to finish: %v", err)
 				}
 			}
+			executor.asyncWG.Wait()
 
 			mu.RLock()
 			defer mu.RUnlock()
@@ -2255,6 +2262,7 @@ func TestPrepareCandidateAsyncGatesPreemptorUntilAssumeVictim(t *testing.T) {
 			}); err != nil {
 				t.Fatalf("Timed out waiting for async preemption to finish: %v", err)
 			}
+			executor.asyncWG.Wait()
 
 			mu.RLock()
 			defer mu.RUnlock()
@@ -2659,6 +2667,7 @@ func TestPreemptionExecutionDurationMetric(t *testing.T) {
 						if err != nil {
 							t.Fatal("async preemption did not complete in time")
 						}
+						executor.asyncWG.Wait()
 					} else {
 						executor.prepareCandidate(ctx, candidate, execPreemptor, "test-plugin")
 					}
